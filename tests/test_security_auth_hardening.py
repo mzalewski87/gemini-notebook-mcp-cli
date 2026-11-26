@@ -477,3 +477,344 @@ def test_cli_login_timeout_also_wipes_ephemeral_browser_profile_when_headless_di
 
     assert result.exit_code == 1
     assert not chrome_prof.exists()
+
+
+def test_cli_login_account_mismatch_retry_ctrl_c_closes_browser_and_wipes_profile(
+    monkeypatch, fake_credential_store
+):
+    """Ctrl+C during AccountMismatchError browser retry still closes Chrome and wipes SSO profile."""
+    from notebooklm_tools.core.auth import AuthManager
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.services.auth_storage import mark_new_profile_protected
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.delenv("NOTEBOOKLM_RPC_TRANSPORT", raising=False)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.is_desktop_session", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.keystore_available", lambda: True)
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.auth_browser.select_auth_backend",
+        lambda preferred=None: {"backend": "chromium_cdp", "browser": "Google Chrome"},
+    )
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr(
+        cli_main,
+        "_validate_saved_profile",
+        lambda auth: (_ for _ in ()).throw(AuthenticationError("Session expired")),
+    )
+
+    mark_new_profile_protected("okta-mismatch")
+    AuthManager("okta-mismatch").save_profile(
+        cookies={"SID": "s0", "HSID": "h0", "SSID": "ss0", "APISID": "a0", "SAPISID": "sa0"},
+        csrf_token="csrf-0",
+        session_id="sess-0",
+        email="alice@corp.example.com",
+        force=True,
+    )
+
+    terminated_calls: list[int] = []
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.cdp.terminate_chrome",
+        lambda *a, **kw: terminated_calls.append(1) or True,
+    )
+
+    chrome_prof = get_storage_dir() / "chrome-profiles" / "okta-mismatch"
+    calls = {"n": 0}
+
+    def fake_extract_cdp(**kwargs):
+        calls["n"] += 1
+        (chrome_prof / "Default").mkdir(parents=True, exist_ok=True)
+        (chrome_prof / "Default" / "Cookies").write_text(
+            f"sso-attempt-{calls['n']}", encoding="utf-8"
+        )
+        if calls["n"] == 1:
+            return {
+                "cookies": {
+                    "SID": "s1",
+                    "HSID": "h1",
+                    "SSID": "ss1",
+                    "APISID": "a1",
+                    "SAPISID": "sa1",
+                },
+                "csrf_token": "csrf-wrong",
+                "session_id": "sess-wrong",
+                "email": "wrong@corp.example.com",
+                "reused_existing": False,
+            }
+        assert kwargs.get("clear_profile") is True
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.extract_cookies_via_cdp", fake_extract_cdp)
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["login", "--profile", "okta-mismatch", "--storage", "protected"],
+    )
+
+    assert result.exit_code == 130, result.output
+    assert "Login cancelled." in result.output
+    assert len(terminated_calls) >= 2
+    assert not chrome_prof.exists()
+
+
+def test_cli_login_account_mismatch_resets_reused_existing_on_retry_timeout(
+    monkeypatch, fake_credential_store
+):
+    """If attempt 1 reused an existing browser with wrong account, retry (clear_profile=True) resets reused_existing and wipes on failure."""
+    from notebooklm_tools.core.auth import AuthManager
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.services.auth_storage import mark_new_profile_protected
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.delenv("NOTEBOOKLM_RPC_TRANSPORT", raising=False)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.is_desktop_session", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.keystore_available", lambda: True)
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.auth_browser.select_auth_backend",
+        lambda preferred=None: {"backend": "chromium_cdp", "browser": "Google Chrome"},
+    )
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.terminate_chrome", lambda: None)
+    monkeypatch.setattr(
+        cli_main,
+        "_validate_saved_profile",
+        lambda auth: (_ for _ in ()).throw(AuthenticationError("Session expired")),
+    )
+
+    mark_new_profile_protected("okta-retry-reset")
+    AuthManager("okta-retry-reset").save_profile(
+        cookies={"SID": "s0", "HSID": "h0", "SSID": "ss0", "APISID": "a0", "SAPISID": "sa0"},
+        csrf_token="csrf-0",
+        session_id="sess-0",
+        email="alice@corp.example.com",
+        force=True,
+    )
+
+    chrome_prof = get_storage_dir() / "chrome-profiles" / "okta-retry-reset"
+    calls = {"n": 0}
+
+    def fake_extract_cdp(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "cookies": {
+                    "SID": "s1",
+                    "HSID": "h1",
+                    "SSID": "ss1",
+                    "APISID": "a1",
+                    "SAPISID": "sa1",
+                },
+                "csrf_token": "csrf-wrong",
+                "session_id": "sess-wrong",
+                "email": "wrong@corp.example.com",
+                "reused_existing": True,
+            }
+        # Retry launches a fresh browser after clear_profile=True, writes Okta cookies, then times out
+        (chrome_prof / "Default").mkdir(parents=True, exist_ok=True)
+        (chrome_prof / "Default" / "Cookies").write_text("retry-okta-sso", encoding="utf-8")
+        raise AuthenticationError(message="Login timeout on retry")
+
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.extract_cookies_via_cdp", fake_extract_cdp)
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["login", "--profile", "okta-retry-reset", "--storage", "protected"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Error on retry:" in result.output
+    assert not chrome_prof.exists()
+
+
+def test_cli_login_credential_store_failure_closes_browser_and_wipes_ephemeral_profile(
+    monkeypatch, fake_credential_store
+):
+    """If OS keystore fails during save_profile after SSO login, browser is closed and SSO profile dir is wiped."""
+    from notebooklm_tools.core.credential_store import BackendUnavailableError
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.delenv("NOTEBOOKLM_RPC_TRANSPORT", raising=False)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.is_desktop_session", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.keystore_available", lambda: True)
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.auth_browser.select_auth_backend",
+        lambda preferred=None: {"backend": "chromium_cdp", "browser": "Google Chrome"},
+    )
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+
+    terminated: list[int] = []
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.cdp.terminate_chrome",
+        lambda *a, **kw: terminated.append(1) or True,
+    )
+
+    chrome_prof = get_storage_dir() / "chrome-profiles" / "okta-ks-fail"
+
+    def fake_extract_cdp(**kwargs):
+        (chrome_prof / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+        (chrome_prof / "Default" / "Network" / "Cookies").write_text(
+            "okta-sso-sqlite", encoding="utf-8"
+        )
+        return {
+            "cookies": {"SID": "s1", "HSID": "h1", "SSID": "ss1", "APISID": "a1", "SAPISID": "sa1"},
+            "csrf_token": "csrf-1",
+            "session_id": "sess-1",
+            "email": "alice@corp.example.com",
+            "reused_existing": False,
+        }
+
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.extract_cookies_via_cdp", fake_extract_cdp)
+    monkeypatch.setattr(
+        "notebooklm_tools.core.credential_store.CredentialStore.write_credentials",
+        lambda self, profile_name, payload: (_ for _ in ()).throw(
+            BackendUnavailableError("Keystore locked mid-login")
+        ),
+    )
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["login", "--profile", "okta-ks-fail", "--storage", "protected"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Keystore locked mid-login" in result.output
+    assert terminated
+    assert not chrome_prof.exists()
+    prof_dir = get_profile_dir("okta-ks-fail", create=False)
+    assert not (prof_dir / "cookies.json").exists()
+    assert not (prof_dir / "credentials.enc").exists()
+
+
+def test_cli_login_abort_when_attached_to_existing_browser_preserves_live_profile(
+    monkeypatch, fake_credential_store
+):
+    """If extract_cookies_via_cdp attached to an already-running browser and aborted before returning, live profile is NOT deleted."""
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import cdp
+    from notebooklm_tools.utils.auth_browser import cleanup_ephemeral_browser_profile
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.delenv("NOTEBOOKLM_RPC_TRANSPORT", raising=False)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.is_desktop_session", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.keystore_available", lambda: True)
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.auth_browser.select_auth_backend",
+        lambda preferred=None: {"backend": "chromium_cdp", "browser": "Google Chrome"},
+    )
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.terminate_chrome", lambda: False)
+
+    chrome_prof = get_storage_dir() / "chrome-profiles" / "live-reused"
+    (chrome_prof / "Default").mkdir(parents=True, exist_ok=True)
+    (chrome_prof / "Default" / "Cookies").write_text("live-browser-db", encoding="utf-8")
+
+    def abort_after_attach(**kwargs):
+        cdp._last_extract_reused_existing = True
+        raise AuthenticationError(message="Login timeout on attached browser")
+
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.extract_cookies_via_cdp", abort_after_attach)
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["login", "--profile", "live-reused", "--storage", "protected"],
+    )
+
+    assert result.exit_code == 1
+    assert (chrome_prof / "Default" / "Cookies").exists()
+
+    # Direct guard check: has_live_mapped_chrome=True also prevents deletion
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.has_live_mapped_chrome", lambda name: True)
+    removed, leftover = cleanup_ephemeral_browser_profile("live-reused", reused_existing=False)
+    assert removed == [] and leftover == []
+    assert (chrome_prof / "Default" / "Cookies").exists()
+
+
+def test_cli_login_early_return_valid_session_wipes_lingering_ephemeral_profile(
+    monkeypatch, fake_credential_store
+):
+    """When saved credentials already validate, running nlm login with NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1 wipes lingering browser profiles."""
+    from notebooklm_tools.core.auth import AuthManager, Profile
+    from notebooklm_tools.services.auth_storage import mark_new_profile_protected
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.delenv("NOTEBOOKLM_RPC_TRANSPORT", raising=False)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.is_desktop_session", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.services.auth_storage.keystore_available", lambda: True)
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.has_live_mapped_chrome", lambda name: False)
+
+    mark_new_profile_protected("okta-existing")
+    AuthManager("okta-existing").save_profile(
+        cookies={"SID": "s1", "HSID": "h1", "SSID": "ss1", "APISID": "a1", "SAPISID": "sa1"},
+        csrf_token="csrf-ok",
+        session_id="sess-ok",
+        email="alice@corp.example.com",
+        force=True,
+    )
+
+    lingering_chrome = get_storage_dir() / "chrome-profiles" / "okta-existing"
+    (lingering_chrome / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+    (lingering_chrome / "Default" / "Network" / "Cookies").write_text(
+        "old-okta-cookies", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_validate_saved_profile",
+        lambda auth: (
+            Profile(
+                name="okta-existing",
+                cookies={"SID": "s1"},
+                email="alice@corp.example.com",
+            ),
+            3,
+        ),
+    )
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["login", "--profile", "okta-existing", "--storage", "protected"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Cleared ephemeral browser profile" in result.output
+    assert not lingering_chrome.exists()
+
+
+def test_doctor_reports_headless_disabled_and_lingering_profile_status(monkeypatch):
+    """nlm doctor recognizes NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1 instead of advising users to save a Chrome profile."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from notebooklm_tools.cli.commands import doctor as doctor_mod
+    from notebooklm_tools.utils.config import get_storage_dir
+
+    monkeypatch.setenv("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH", "1")
+    monkeypatch.setattr("notebooklm_tools.utils.cdp.get_chrome_path", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr(
+        "notebooklm_tools.utils.cdp.get_browser_display_name", lambda: "Google Chrome"
+    )
+
+    buf_clean = StringIO()
+    monkeypatch.setattr(
+        doctor_mod, "console", Console(file=buf_clean, force_terminal=False, width=200)
+    )
+    assert doctor_mod._check_chrome(verbose=False) is True
+    out_clean = buf_clean.getvalue()
+    assert "ephemeral browser profile clean" in out_clean
+    assert "save Chrome profile" not in out_clean
+
+    lingering = get_storage_dir() / "chrome-profiles" / "default" / "Default"
+    lingering.mkdir(parents=True, exist_ok=True)
+    buf_dirty = StringIO()
+    monkeypatch.setattr(
+        doctor_mod, "console", Console(file=buf_dirty, force_terminal=False, width=200)
+    )
+    assert doctor_mod._check_chrome(verbose=False) is True
+    out_dirty = buf_dirty.getvalue()
+    assert "clear lingering browser profile" in out_dirty

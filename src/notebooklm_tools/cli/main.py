@@ -492,7 +492,7 @@ def _maybe_cleanup_ephemeral_browser_profile(
     reused_existing: bool = False,
 ) -> None:
     """Remove managed browser user-data-dir when NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1."""
-    if managed_browser_backend not in {"chromium_cdp", "firefox_profile"}:
+    if managed_browser_backend not in {"chromium_cdp", "firefox_profile", "any"}:
         return
     from notebooklm_tools.utils.auth_browser import cleanup_ephemeral_browser_profile
 
@@ -587,6 +587,7 @@ def login_callback(
     from notebooklm_tools.services.errors import (
         AccountMismatchError,
         ClientAuthenticationError,
+        CredentialStoreError,
         NLMError,
     )
     from notebooklm_tools.utils.auth_browser import extract_cookies_via_browser, select_auth_backend
@@ -647,10 +648,12 @@ def login_callback(
             console.print(f"  Profile saved: {profile}")
             console.print(f"  Credentials saved to: {auth.profile_dir}")
             _announce_protected(choice)
-        except NLMError as e:
-            console.print(f"[red]Error:[/red] {e.message}")
-            if e.hint:
-                console.print(f"\n[dim]Hint: {e.hint}[/dim]")
+        except (NLMError, CredentialStoreError) as e:
+            msg = e.message if isinstance(e, NLMError) else str(e)
+            console.print(f"[red]Error:[/red] {msg}")
+            hint = getattr(e, "hint", None)
+            if hint:
+                console.print(f"\n[dim]Hint: {hint}[/dim]")
             raise typer.Exit(1) from e
         return
 
@@ -674,395 +677,405 @@ def login_callback(
         try:
             p, notebook_count = _validate_saved_profile(auth)
             _print_auth_valid(p, notebook_count)
+            _maybe_cleanup_ephemeral_browser_profile(
+                profile,
+                managed_browser_backend="any",
+                reused_existing=False,
+            )
             return
         except (NLMError, ClientAuthenticationError):
             pass
+
+    from notebooklm_tools.utils.cdp import (
+        extract_cookies_via_cdp,
+        extract_cookies_via_existing_cdp,
+        last_extract_reused_existing,
+        reset_last_extract_reused_existing,
+        terminate_chrome,
+    )
 
     launched_local_chrome = False
     managed_browser_backend = ""
     managed_browser_name = ""
     reused_existing_browser = False
+    browser_cleanup_done = False
 
-    try:
-        from notebooklm_tools.utils.cdp import (
-            extract_cookies_via_cdp,
-            extract_cookies_via_existing_cdp,
-            terminate_chrome,
-        )
-
-        # Default cdp_url for the builtin provider — used to detect when the
-        # user explicitly passes their own --cdp-url value.
-        _BUILTIN_CDP_DEFAULT = "http://127.0.0.1:18800"
-
-        if wsl:
-            # WSL mode: Launch Windows Chrome from WSL to avoid terminal corruption
-            from notebooklm_tools.utils.wsl import (
-                MIRRORED_LOOPBACK_IP,
-                check_firewall_rule,
-                get_windows_host_ip,
-                is_wsl,
-                launch_windows_chrome,
-                terminate_windows_chrome,
-                wait_for_cdp,
-            )
-
-            if not is_wsl():
-                console.print(
-                    "[yellow]Warning:[/yellow] --wsl flag used but not in WSL environment. Ignoring."
-                )
-                wsl = False
-
-        if wsl:
-            from notebooklm_tools.utils.wsl import DEFAULT_WSL_CDP_PORT, WSL_ADAPTER_ALIAS
-
-            wsl_port = DEFAULT_WSL_CDP_PORT
-            # Chrome binds to localhost only (newer Chrome ignores
-            # --remote-debugging-address=0.0.0.0), so we launch it
-            # on a different port and rely on a netsh portproxy rule
-            # (listenport=wsl_port -> connectport=chrome_port) to
-            # bridge WSL traffic to localhost.
-            chrome_port = wsl_port + 1
-            windows_ip = get_windows_host_ip()
-
-            if not windows_ip:
-                console.print("[red]Error:[/red] Could not determine Windows host IP.")
-                console.print("[dim]Hint: Check /etc/resolv.conf in WSL[/dim]")
-                raise typer.Exit(1)
-
-            is_mirrored = windows_ip == MIRRORED_LOOPBACK_IP
-            wsl_cdp_url = f"http://{windows_ip}:{wsl_port}"
-
-            console.print("[bold]WSL2 detected - launching Windows Chrome[/bold]")
-            console.print(
-                f"[dim]Windows host: {windows_ip}:{wsl_port} (proxy) -> localhost:{chrome_port} (Chrome)[/dim]"
-            )
-            console.print("[dim]Chrome binds to localhost; netsh portproxy bridges WSL[/dim]")
-
-            # Check Windows Firewall (not needed in mirrored mode —
-            # loopback traffic never crosses the Windows Firewall)
-            if is_mirrored:
-                console.print(
-                    "[dim]Mirrored networking: firewall rule not required (loopback)[/dim]"
-                )
-            elif not check_firewall_rule(wsl_port):
-                console.print("\n[yellow]Windows Firewall Setup Required[/yellow]")
-                console.print(
-                    f"\nA firewall rule is needed to allow WSL to connect to Windows Chrome on port {wsl_port}."
-                )
-                console.print(
-                    "\n[bold]Step 1:[/bold] Open [cyan]Windows PowerShell as Administrator[/cyan] and run:"
-                )
-                console.print(
-                    f'\n  New-NetFirewallRule -DisplayName "NotebookLM-CDP-{wsl_port}" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {wsl_port} -InterfaceAlias "{WSL_ADAPTER_ALIAS}" -RemoteAddress LocalSubnet\n'
-                )
-                console.print(
-                    "[bold]Step 2:[/bold] After running the command above, press [bold]Enter[/bold] here to continue..."
-                )
-
-                input()
-
-                # Re-check if rule was created
-                if check_firewall_rule(wsl_port):
-                    console.print("[green]✓[/green] Firewall rule detected!")
-                else:
-                    console.print(
-                        "[yellow]Warning:[/yellow] Rule not yet detected, but will attempt to continue..."
-                    )
-                console.print()
-            else:
-                console.print("[dim]Windows Firewall: rule exists[/dim]")
-                console.print(
-                    f'[dim]If you created it before v0.11.2 it may not be scoped to "{WSL_ADAPTER_ALIAS}".[/dim]'
-                )
-                console.print(
-                    "[dim]See docs/WSL_SETUP.md (Removing the bridge) to check and replace it.[/dim]"
-                )
-            console.print()
-
-            try:
-                chrome_process = launch_windows_chrome(chrome_port)
-                console.print(f"[dim]Chrome PID: {chrome_process.pid}[/dim]")
-            except RuntimeError as e:
-                console.print(f"[red]Error:[/red] {e}")
-                console.print("[dim]Hint: Ensure Chrome is installed on Windows side[/dim]")
-                raise typer.Exit(1) from e
-
-            console.print("[dim]Waiting for Chrome DevTools Protocol...[/dim]")
-            if not wait_for_cdp(wsl_cdp_url, timeout=30):
-                console.print(
-                    f"[red]Error:[/red] Could not connect to CDP at {wsl_cdp_url} within 30 seconds."
-                )
-                console.print("\n[yellow]Troubleshooting:[/yellow]")
-                if is_mirrored:
-                    console.print(
-                        "  1. Ensure the netsh portproxy rule is active (netsh interface portproxy show all)"
-                    )
-                else:
-                    console.print("  1. Ensure the Windows Firewall rule was created (step above)")
-                console.print("  2. If Chrome is still running, close it and retry")
-                console.print("  3. Or use manual mode: nlm login --manual --file <path>")
-                terminate_windows_chrome(chrome_process)
-                raise typer.Exit(1)
-
-            console.print("[green]✓[/green] Chrome ready, connecting...\n")
-
-            try:
-                result = extract_cookies_via_existing_cdp(
-                    cdp_url=wsl_cdp_url,
-                    wait_for_login=True,
-                    login_timeout=300,
-                )
-            finally:
-                # Always terminate Windows Chrome
-                terminate_windows_chrome(chrome_process)
-
-            launched_local_chrome = True
-
-        elif provider == "openclaw" or (provider == "builtin" and cdp_url != _BUILTIN_CDP_DEFAULT):
-            # External CDP path: connect to an already-running browser.
-            # Triggered by --provider openclaw OR when the user explicitly
-            # passes a --cdp-url (indicating they have a running Chrome).
-            label = "openclaw" if provider == "openclaw" else "builtin (external CDP)"
-            console.print("[bold]Using external CDP authentication[/bold]")
-            console.print(f"[dim]Provider: {label} | CDP: {cdp_url}[/dim]\n")
-
-            result = extract_cookies_via_existing_cdp(
-                cdp_url=cdp_url,
-                wait_for_login=True,
-                login_timeout=300,
-            )
+    def _finish_managed_browser_session(*, announce_close: bool = False) -> None:
+        nonlocal browser_cleanup_done, reused_existing_browser
+        if browser_cleanup_done:
+            return
+        browser_cleanup_done = True
+        if last_extract_reused_existing():
+            reused_existing_browser = True
+        if announce_close and launched_local_chrome:
+            if managed_browser_name:
+                console.print(f"[dim]Closing {managed_browser_name}...[/dim]")
+            with contextlib.suppress(Exception):
+                terminate_chrome()
         else:
-            backend = select_auth_backend()
-            if backend is None:
-                extract_cookies_via_browser(profile_name=profile, clear_profile=clear)
-                raise AssertionError("Authentication backend unexpectedly returned no result")
-
-            managed_browser_backend = backend["backend"]
-            managed_browser_name = backend["browser"]
-            if managed_browser_backend == "firefox_profile":
-                console.print("[bold]Launching Firefox for authentication...[/bold]")
-                console.print("[dim]Using an isolated Firefox profile[/dim]\n")
-                result, _ = extract_cookies_via_browser(
-                    profile_name=profile,
-                    clear_profile=clear,
-                    preferred="firefox",
-                )
-            else:
-                from notebooklm_tools.utils.cdp import get_chrome_path
-                from notebooklm_tools.utils.config import (
-                    check_migration_sources,
-                    get_storage_dir,
-                    run_migration,
-                )
-
-                get_chrome_path()
-                console.print(
-                    f"[bold]Launching {managed_browser_name} for authentication...[/bold]"
-                )
-                console.print("[dim]Using Chrome DevTools Protocol[/dim]\n")
-
-                chrome_profile = get_storage_dir() / "chrome-profile"
-                profile_exists = chrome_profile.exists() and (
-                    (chrome_profile / "Default").exists()
-                    or (chrome_profile / "Local State").exists()
-                )
-                if not profile_exists and not clear:
-                    sources = check_migration_sources()
-                    if sources["chrome_profiles"]:
-                        console.print(
-                            "[yellow]Found Chrome profile from legacy installation![/yellow]"
-                        )
-                        for src in sources["chrome_profiles"]:
-                            console.print(f"  [dim]{src}[/dim]")
-                        console.print("[dim]Migrating to new location...[/dim]")
-                        for action in run_migration(dry_run=False):
-                            console.print(f"  [green]✓[/green] {action}")
-                        console.print()
-
-                console.print(f"Starting {managed_browser_name}...")
-                result = extract_cookies_via_cdp(
-                    auto_launch=True,
-                    wait_for_login=True,
-                    login_timeout=300,
-                    profile_name=profile,
-                    clear_profile=clear,
-                )
-                launched_local_chrome = True
-
-        reused_existing_browser = bool(result.get("reused_existing"))
-        if reused_existing_browser:
-            console.print(
-                f"[yellow]Warning:[/yellow] Connected to an already-running {managed_browser_name} instance. "
-                "Profile isolation may not apply — verify the account is correct."
-            )
-
-        cookies = result["cookies"]
-        csrf_token = result.get("csrf_token", "")
-        session_id = result.get("session_id", "")
-        email = result.get("email", "")
-        build_label = result.get("build_label", "")
-        base_host = result.get("base_host", "")
-
-        # Save to profile
-        _save_with_storage_choice(
-            profile,
-            choice,
-            lambda: auth.save_profile(
-                cookies=cookies,
-                csrf_token=csrf_token,
-                session_id=session_id,
-                email=email,
-                force=force,
-                build_label=build_label,
-                base_host=base_host,
-                browser_backend=managed_browser_backend or None,
-            ),
-        )
-
-        # Close builtin auth Chrome to release profile lock (enables headless auth later)
-        if launched_local_chrome:
-            console.print(f"[dim]Closing {managed_browser_name}...[/dim]")
-            terminate_chrome()
+            _close_login_chrome()
         _maybe_cleanup_ephemeral_browser_profile(
             profile,
             managed_browser_backend=managed_browser_backend,
             reused_existing=reused_existing_browser,
         )
 
-        console.print("\n[green]✓[/green] Successfully authenticated!")
-        console.print(f"  Profile: {profile}")
-        console.print(f"  Provider: {provider}")
-        console.print(f"  Cookies: {len(cookies)} extracted")
-        console.print(f"  CSRF Token: {'Yes' if csrf_token else 'No (will be auto-extracted)'}")
-        if email:
-            console.print(f"  Account: {email}")
-        console.print(f"  Credentials saved to: {auth.profile_dir}")
-        _announce_protected(choice)
-        if not choice.is_new:
-            _maybe_prompt_protect_mode(profile)
+    reset_last_extract_reused_existing()
 
-    except AccountMismatchError as e:
-        if provider == "builtin" and not force:
-            # The Chrome data dir has a stale Google login from a different
-            # account.  Auto-retry: clear it and relaunch so the user can
-            # log in with the correct account.
-            console.print(
-                f"\n[yellow]⚠[/yellow]  Wrong Google account detected "
-                f"([bold]{result.get('email', '?')}[/bold] instead of "
-                f"[bold]{e.stored_email}[/bold])."
-            )
-            console.print(
-                f"[dim]Clearing stale browser session and relaunching {managed_browser_name}...[/dim]\n"
-            )
+    try:
+        try:
+            # Default cdp_url for the builtin provider — used to detect when the
+            # user explicitly passes their own --cdp-url value.
+            _BUILTIN_CDP_DEFAULT = "http://127.0.0.1:18800"
 
-            if launched_local_chrome:
-                with contextlib.suppress(Exception):
-                    terminate_chrome()
+            if wsl:
+                # WSL mode: Launch Windows Chrome from WSL to avoid terminal corruption
+                from notebooklm_tools.utils.wsl import (
+                    MIRRORED_LOOPBACK_IP,
+                    check_firewall_rule,
+                    get_windows_host_ip,
+                    is_wsl,
+                    launch_windows_chrome,
+                    terminate_windows_chrome,
+                    wait_for_cdp,
+                )
 
-            # Retry with cleared Chrome profile
-            try:
+                if not is_wsl():
+                    console.print(
+                        "[yellow]Warning:[/yellow] --wsl flag used but not in WSL environment. Ignoring."
+                    )
+                    wsl = False
+
+            if wsl:
+                from notebooklm_tools.utils.wsl import DEFAULT_WSL_CDP_PORT, WSL_ADAPTER_ALIAS
+
+                wsl_port = DEFAULT_WSL_CDP_PORT
+                # Chrome binds to localhost only (newer Chrome ignores
+                # --remote-debugging-address=0.0.0.0), so we launch it
+                # on a different port and rely on a netsh portproxy rule
+                # (listenport=wsl_port -> connectport=chrome_port) to
+                # bridge WSL traffic to localhost.
+                chrome_port = wsl_port + 1
+                windows_ip = get_windows_host_ip()
+
+                if not windows_ip:
+                    console.print("[red]Error:[/red] Could not determine Windows host IP.")
+                    console.print("[dim]Hint: Check /etc/resolv.conf in WSL[/dim]")
+                    raise typer.Exit(1)
+
+                is_mirrored = windows_ip == MIRRORED_LOOPBACK_IP
+                wsl_cdp_url = f"http://{windows_ip}:{wsl_port}"
+
+                console.print("[bold]WSL2 detected - launching Windows Chrome[/bold]")
+                console.print(
+                    f"[dim]Windows host: {windows_ip}:{wsl_port} (proxy) -> localhost:{chrome_port} (Chrome)[/dim]"
+                )
+                console.print("[dim]Chrome binds to localhost; netsh portproxy bridges WSL[/dim]")
+
+                # Check Windows Firewall (not needed in mirrored mode —
+                # loopback traffic never crosses the Windows Firewall)
+                if is_mirrored:
+                    console.print(
+                        "[dim]Mirrored networking: firewall rule not required (loopback)[/dim]"
+                    )
+                elif not check_firewall_rule(wsl_port):
+                    console.print("\n[yellow]Windows Firewall Setup Required[/yellow]")
+                    console.print(
+                        f"\nA firewall rule is needed to allow WSL to connect to Windows Chrome on port {wsl_port}."
+                    )
+                    console.print(
+                        "\n[bold]Step 1:[/bold] Open [cyan]Windows PowerShell as Administrator[/cyan] and run:"
+                    )
+                    console.print(
+                        f'\n  New-NetFirewallRule -DisplayName "NotebookLM-CDP-{wsl_port}" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {wsl_port} -InterfaceAlias "{WSL_ADAPTER_ALIAS}" -RemoteAddress LocalSubnet\n'
+                    )
+                    console.print(
+                        "[bold]Step 2:[/bold] After running the command above, press [bold]Enter[/bold] here to continue..."
+                    )
+
+                    input()
+
+                    # Re-check if rule was created
+                    if check_firewall_rule(wsl_port):
+                        console.print("[green]✓[/green] Firewall rule detected!")
+                    else:
+                        console.print(
+                            "[yellow]Warning:[/yellow] Rule not yet detected, but will attempt to continue..."
+                        )
+                    console.print()
+                else:
+                    console.print("[dim]Windows Firewall: rule exists[/dim]")
+                    console.print(
+                        f'[dim]If you created it before v0.11.2 it may not be scoped to "{WSL_ADAPTER_ALIAS}".[/dim]'
+                    )
+                    console.print(
+                        "[dim]See docs/WSL_SETUP.md (Removing the bridge) to check and replace it.[/dim]"
+                    )
+                console.print()
+
+                try:
+                    chrome_process = launch_windows_chrome(chrome_port)
+                    console.print(f"[dim]Chrome PID: {chrome_process.pid}[/dim]")
+                except RuntimeError as e:
+                    console.print(f"[red]Error:[/red] {e}")
+                    console.print("[dim]Hint: Ensure Chrome is installed on Windows side[/dim]")
+                    raise typer.Exit(1) from e
+
+                console.print("[dim]Waiting for Chrome DevTools Protocol...[/dim]")
+                if not wait_for_cdp(wsl_cdp_url, timeout=30):
+                    console.print(
+                        f"[red]Error:[/red] Could not connect to CDP at {wsl_cdp_url} within 30 seconds."
+                    )
+                    console.print("\n[yellow]Troubleshooting:[/yellow]")
+                    if is_mirrored:
+                        console.print(
+                            "  1. Ensure the netsh portproxy rule is active (netsh interface portproxy show all)"
+                        )
+                    else:
+                        console.print(
+                            "  1. Ensure the Windows Firewall rule was created (step above)"
+                        )
+                    console.print("  2. If Chrome is still running, close it and retry")
+                    console.print("  3. Or use manual mode: nlm login --manual --file <path>")
+                    terminate_windows_chrome(chrome_process)
+                    raise typer.Exit(1)
+
+                console.print("[green]✓[/green] Chrome ready, connecting...\n")
+
+                try:
+                    result = extract_cookies_via_existing_cdp(
+                        cdp_url=wsl_cdp_url,
+                        wait_for_login=True,
+                        login_timeout=300,
+                    )
+                finally:
+                    # Always terminate Windows Chrome
+                    terminate_windows_chrome(chrome_process)
+
+                launched_local_chrome = True
+
+            elif provider == "openclaw" or (
+                provider == "builtin" and cdp_url != _BUILTIN_CDP_DEFAULT
+            ):
+                # External CDP path: connect to an already-running browser.
+                # Triggered by --provider openclaw OR when the user explicitly
+                # passes a --cdp-url (indicating they have a running Chrome).
+                label = "openclaw" if provider == "openclaw" else "builtin (external CDP)"
+                console.print("[bold]Using external CDP authentication[/bold]")
+                console.print(f"[dim]Provider: {label} | CDP: {cdp_url}[/dim]\n")
+
+                result = extract_cookies_via_existing_cdp(
+                    cdp_url=cdp_url,
+                    wait_for_login=True,
+                    login_timeout=300,
+                )
+            else:
+                backend = select_auth_backend()
+                if backend is None:
+                    extract_cookies_via_browser(profile_name=profile, clear_profile=clear)
+                    raise AssertionError("Authentication backend unexpectedly returned no result")
+
+                managed_browser_backend = backend["backend"]
+                managed_browser_name = backend["browser"]
                 if managed_browser_backend == "firefox_profile":
+                    console.print("[bold]Launching Firefox for authentication...[/bold]")
+                    console.print("[dim]Using an isolated Firefox profile[/dim]\n")
                     result, _ = extract_cookies_via_browser(
                         profile_name=profile,
-                        clear_profile=True,
+                        clear_profile=clear,
                         preferred="firefox",
                     )
                 else:
+                    from notebooklm_tools.utils.cdp import get_chrome_path
+                    from notebooklm_tools.utils.config import (
+                        check_migration_sources,
+                        get_storage_dir,
+                        run_migration,
+                    )
+
+                    get_chrome_path()
+                    console.print(
+                        f"[bold]Launching {managed_browser_name} for authentication...[/bold]"
+                    )
+                    console.print("[dim]Using Chrome DevTools Protocol[/dim]\n")
+
+                    chrome_profile = get_storage_dir() / "chrome-profile"
+                    profile_exists = chrome_profile.exists() and (
+                        (chrome_profile / "Default").exists()
+                        or (chrome_profile / "Local State").exists()
+                    )
+                    if not profile_exists and not clear:
+                        sources = check_migration_sources()
+                        if sources["chrome_profiles"]:
+                            console.print(
+                                "[yellow]Found Chrome profile from legacy installation![/yellow]"
+                            )
+                            for src in sources["chrome_profiles"]:
+                                console.print(f"  [dim]{src}[/dim]")
+                            console.print("[dim]Migrating to new location...[/dim]")
+                            for action in run_migration(dry_run=False):
+                                console.print(f"  [green]✓[/green] {action}")
+                            console.print()
+
+                    console.print(f"Starting {managed_browser_name}...")
                     result = extract_cookies_via_cdp(
                         auto_launch=True,
                         wait_for_login=True,
                         login_timeout=300,
                         profile_name=profile,
-                        clear_profile=True,
+                        clear_profile=clear,
                     )
                     launched_local_chrome = True
-                reused_existing_browser = bool(result.get("reused_existing"))
 
-                cookies = result["cookies"]
-                csrf_token = result.get("csrf_token", "")
-                session_id = result.get("session_id", "")
-                email = result.get("email", "")
-                build_label = result.get("build_label", "")
-                base_host = result.get("base_host", "")
-
-                _save_with_storage_choice(
-                    profile,
-                    choice,
-                    lambda: auth.save_profile(
-                        cookies=cookies,
-                        csrf_token=csrf_token,
-                        session_id=session_id,
-                        email=email,
-                        force=True,  # Allow overwrite on retry
-                        build_label=build_label,
-                        base_host=base_host,
-                        browser_backend=managed_browser_backend or None,
-                    ),
-                )
-
-                if launched_local_chrome:
-                    console.print(f"[dim]Closing {managed_browser_name}...[/dim]")
-                    terminate_chrome()
-                _maybe_cleanup_ephemeral_browser_profile(
-                    profile,
-                    managed_browser_backend=managed_browser_backend,
-                    reused_existing=reused_existing_browser,
-                )
-
-                console.print("\n[green]✓[/green] Successfully authenticated!")
-                console.print(f"  Profile: {profile}")
-                console.print(f"  Provider: {provider}")
-                console.print(f"  Cookies: {len(cookies)} extracted")
+            reused_existing_browser = bool(result.get("reused_existing"))
+            if reused_existing_browser:
                 console.print(
-                    f"  CSRF Token: {'Yes' if csrf_token else 'No (will be auto-extracted)'}"
+                    f"[yellow]Warning:[/yellow] Connected to an already-running {managed_browser_name} instance. "
+                    "Profile isolation may not apply — verify the account is correct."
                 )
-                if email:
-                    console.print(f"  Account: {email}")
-                console.print(f"  Credentials saved to: {auth.profile_dir}")
-                _announce_protected(choice)
-                if not choice.is_new:
-                    _maybe_prompt_protect_mode(profile)
-            except NLMError as retry_err:
-                _close_login_chrome()
-                _maybe_cleanup_ephemeral_browser_profile(
-                    profile,
-                    managed_browser_backend=managed_browser_backend,
-                    reused_existing=reused_existing_browser,
-                )
-                console.print(f"\n[red]Error on retry:[/red] {retry_err.message}")
-                if retry_err.hint:
-                    console.print(f"\n[dim]Hint: {retry_err.hint}[/dim]")
-                raise typer.Exit(1) from retry_err
-        else:
-            _close_login_chrome()
-            _maybe_cleanup_ephemeral_browser_profile(
+
+            cookies = result["cookies"]
+            csrf_token = result.get("csrf_token", "")
+            session_id = result.get("session_id", "")
+            email = result.get("email", "")
+            build_label = result.get("build_label", "")
+            base_host = result.get("base_host", "")
+
+            # Save to profile
+            _save_with_storage_choice(
                 profile,
-                managed_browser_backend=managed_browser_backend,
-                reused_existing=reused_existing_browser,
+                choice,
+                lambda: auth.save_profile(
+                    cookies=cookies,
+                    csrf_token=csrf_token,
+                    session_id=session_id,
+                    email=email,
+                    force=force,
+                    build_label=build_label,
+                    base_host=base_host,
+                    browser_backend=managed_browser_backend or None,
+                ),
             )
-            console.print(f"\n[red]Error:[/red] {e.message}")
-            console.print(f"\n[yellow]Hint:[/yellow] {e.hint}")
-            raise typer.Exit(1) from e
-    except NLMError as e:
-        _close_login_chrome()
-        _maybe_cleanup_ephemeral_browser_profile(
-            profile,
-            managed_browser_backend=managed_browser_backend,
-            reused_existing=reused_existing_browser,
-        )
-        console.print(f"\n[red]Error:[/red] {e.message}")
-        if e.hint:
-            console.print(f"\n[dim]Hint: {e.hint}[/dim]")
+
+            # Close builtin auth Chrome and wipe ephemeral profile when headless refresh is off
+            _finish_managed_browser_session(announce_close=True)
+
+            console.print("\n[green]✓[/green] Successfully authenticated!")
+            console.print(f"  Profile: {profile}")
+            console.print(f"  Provider: {provider}")
+            console.print(f"  Cookies: {len(cookies)} extracted")
+            console.print(f"  CSRF Token: {'Yes' if csrf_token else 'No (will be auto-extracted)'}")
+            if email:
+                console.print(f"  Account: {email}")
+            console.print(f"  Credentials saved to: {auth.profile_dir}")
+            _announce_protected(choice)
+            if not choice.is_new:
+                _maybe_prompt_protect_mode(profile)
+
+        except AccountMismatchError as e:
+            if provider == "builtin" and not force:
+                # The Chrome data dir has a stale Google login from a different
+                # account.  Auto-retry: clear it and relaunch so the user can
+                # log in with the correct account.
+                console.print(
+                    f"\n[yellow]⚠[/yellow]  Wrong Google account detected "
+                    f"([bold]{result.get('email', '?')}[/bold] instead of "
+                    f"[bold]{e.stored_email}[/bold])."
+                )
+                console.print(
+                    f"[dim]Clearing stale browser session and relaunching {managed_browser_name}...[/dim]\n"
+                )
+
+                _close_login_chrome()
+                launched_local_chrome = False
+                reused_existing_browser = False
+                reset_last_extract_reused_existing()
+
+                # Retry with cleared Chrome profile
+                try:
+                    if managed_browser_backend == "firefox_profile":
+                        result, _ = extract_cookies_via_browser(
+                            profile_name=profile,
+                            clear_profile=True,
+                            preferred="firefox",
+                        )
+                    else:
+                        result = extract_cookies_via_cdp(
+                            auto_launch=True,
+                            wait_for_login=True,
+                            login_timeout=300,
+                            profile_name=profile,
+                            clear_profile=True,
+                        )
+                        launched_local_chrome = True
+                    reused_existing_browser = bool(result.get("reused_existing"))
+
+                    cookies = result["cookies"]
+                    csrf_token = result.get("csrf_token", "")
+                    session_id = result.get("session_id", "")
+                    email = result.get("email", "")
+                    build_label = result.get("build_label", "")
+                    base_host = result.get("base_host", "")
+
+                    _save_with_storage_choice(
+                        profile,
+                        choice,
+                        lambda: auth.save_profile(
+                            cookies=cookies,
+                            csrf_token=csrf_token,
+                            session_id=session_id,
+                            email=email,
+                            force=True,  # Allow overwrite on retry
+                            build_label=build_label,
+                            base_host=base_host,
+                            browser_backend=managed_browser_backend or None,
+                        ),
+                    )
+
+                    _finish_managed_browser_session(announce_close=True)
+
+                    console.print("\n[green]✓[/green] Successfully authenticated!")
+                    console.print(f"  Profile: {profile}")
+                    console.print(f"  Provider: {provider}")
+                    console.print(f"  Cookies: {len(cookies)} extracted")
+                    console.print(
+                        f"  CSRF Token: {'Yes' if csrf_token else 'No (will be auto-extracted)'}"
+                    )
+                    if email:
+                        console.print(f"  Account: {email}")
+                    console.print(f"  Credentials saved to: {auth.profile_dir}")
+                    _announce_protected(choice)
+                    if not choice.is_new:
+                        _maybe_prompt_protect_mode(profile)
+                except (NLMError, CredentialStoreError) as retry_err:
+                    _finish_managed_browser_session()
+                    retry_msg = (
+                        retry_err.message if isinstance(retry_err, NLMError) else str(retry_err)
+                    )
+                    console.print(f"\n[red]Error on retry:[/red] {retry_msg}")
+                    retry_hint = getattr(retry_err, "hint", None)
+                    if retry_hint:
+                        console.print(f"\n[dim]Hint: {retry_hint}[/dim]")
+                    raise typer.Exit(1) from retry_err
+            else:
+                _finish_managed_browser_session()
+                console.print(f"\n[red]Error:[/red] {e.message}")
+                console.print(f"\n[yellow]Hint:[/yellow] {e.hint}")
+                raise typer.Exit(1) from e
+    except (NLMError, CredentialStoreError) as e:
+        _finish_managed_browser_session()
+        err_msg = e.message if isinstance(e, NLMError) else str(e)
+        console.print(f"\n[red]Error:[/red] {err_msg}")
+        err_hint = getattr(e, "hint", None)
+        if err_hint:
+            console.print(f"\n[dim]Hint: {err_hint}[/dim]")
         raise typer.Exit(1) from e
     except KeyboardInterrupt:
-        _close_login_chrome()
-        _maybe_cleanup_ephemeral_browser_profile(
-            profile,
-            managed_browser_backend=managed_browser_backend,
-            reused_existing=reused_existing_browser,
-        )
+        _finish_managed_browser_session()
         console.print("\n[yellow]Login cancelled.[/yellow]")
         raise typer.Exit(130) from None
+    finally:
+        _finish_managed_browser_session()
 
 
 @profile_app.command("list")

@@ -90,6 +90,9 @@ __all__ = [
     "extract_cookies_via_cdp",
     "extract_cookies_via_existing_cdp",
     "close_profile_owned_cdp_browser",
+    "has_live_mapped_chrome",
+    "last_extract_reused_existing",
+    "reset_last_extract_reused_existing",
     "run_headless_auth",
     "has_chrome_profile",
     "terminate_chrome",
@@ -1009,6 +1012,33 @@ def launch_chrome_process(
 # Module-level Chrome state for termination and reconnection
 _chrome_process: subprocess.Popen[bytes] | None = None
 _chrome_port: int | None = None
+_last_extract_reused_existing: bool = False
+
+
+def reset_last_extract_reused_existing() -> None:
+    """Reset the per-attempt marker tracking whether CDP attached to an existing browser."""
+    global _last_extract_reused_existing
+    _last_extract_reused_existing = False
+
+
+def last_extract_reused_existing() -> bool:
+    """Return True if the latest extract_cookies_via_cdp attached to an existing/locked browser."""
+    return _last_extract_reused_existing
+
+
+def has_live_mapped_chrome(profile_name: str = "default") -> bool:
+    """Return True if chrome-port-map.json records a live process owning this profile."""
+    for port_str, entry in _read_port_map().items():
+        if entry.get("profile") != profile_name:
+            continue
+        try:
+            port = int(port_str)
+        except (TypeError, ValueError):
+            continue
+        pid = entry.get("pid")
+        if _mapped_chrome_owns_profile(pid, profile_name, port):
+            return True
+    return False
 
 
 def launch_chrome(
@@ -1617,6 +1647,9 @@ def extract_cookies_via_cdp(
     Raises:
         AuthenticationError: If extraction fails
     """
+    global _last_extract_reused_existing
+    _last_extract_reused_existing = False
+
     if clear_profile:
         chrome_path = get_chrome_path()
         if chrome_path:
@@ -1639,6 +1672,7 @@ def extract_cookies_via_cdp(
     if existing_port:
         port = existing_port
         reused_existing = True
+        _last_extract_reused_existing = True
 
     if not debugger_url and auto_launch:
         chrome_path = get_chrome_path()
@@ -1657,7 +1691,8 @@ def extract_cookies_via_cdp(
         profile_dir = _get_profile_dir_for_launch(chrome_path, profile_name)
 
         if is_profile_locked(profile_name, profile_dir):
-            # Profile locked but no browser found on known ports - stale lock?
+            # Profile locked by another browser process - do not wipe it on error cleanup
+            _last_extract_reused_existing = True
             raise AuthenticationError(
                 message="The NLM auth profile is locked but no browser instance was found",
                 hint=f"Close any stuck browser processes or delete the SingletonLock file in the {profile_name} browser profile.",
@@ -1724,6 +1759,7 @@ def extract_cookies_via_cdp(
             # Chrome was already running under a different process, so the browser we
             # launched handed off to it and exited immediately without ever binding the
             # remote-debugging port.
+            _last_extract_reused_existing = True
             hint = (
                 "Fully quit Chrome (all windows) and run 'nlm login' again. "
                 "If that doesn't help, use 'nlm login --manual' to import cookies from a file."

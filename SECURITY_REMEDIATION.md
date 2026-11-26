@@ -125,7 +125,7 @@ uv export --no-hashes --no-emit-project -o requirements-audit.txt
 uv run pip-audit -r requirements-audit.txt
 rm requirements-audit.txt
 
-# 2. Security regression & full unit test suites (53 security tests + full suite)
+# 2. Security regression & full unit test suites (59 security tests + full suite)
 uv run pytest tests/test_security_auth_hardening.py \
               tests/test_security_tools_hardening.py \
               tests/test_security_untrusted_content.py

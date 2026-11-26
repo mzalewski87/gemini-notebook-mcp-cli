@@ -1,5 +1,6 @@
 """Diagnostic command for troubleshooting Gemini Notebook MCP setup."""
 
+import os
 import platform
 import shutil
 
@@ -355,7 +356,18 @@ def _check_wsl_chrome(verbose: bool) -> bool:
                 has_profile = True
                 console.print(f"  Saved profile: [green]{profile_dir.name}[/green]")
 
-    if has_profile:
+    if os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") == "1":
+        if has_profile:
+            console.print(
+                "  Headless auth: [yellow]disabled[/yellow] "
+                "(NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1; run 'nlm login' to clear lingering browser profile)"
+            )
+        else:
+            console.print(
+                "  Headless auth: [dim]disabled[/dim] "
+                "(NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1; ephemeral browser profile clean)"
+            )
+    elif has_profile:
         console.print("  Headless auth: [green]available[/green]")
     else:
         console.print("  Headless auth: [yellow]not available[/yellow]")
@@ -407,7 +419,26 @@ def _check_chrome(verbose: bool) -> bool:
         if verbose:
             console.print(f"  Legacy profile: [dim]{legacy_chrome}[/dim]")
 
-    if has_profile:
+    firefox_profiles_dir = get_storage_dir() / "firefox-profiles"
+    if firefox_profiles_dir.exists():
+        for ff_dir in firefox_profiles_dir.iterdir():
+            if ff_dir.is_dir() and (ff_dir / "cookies.sqlite").exists():
+                has_profile = True
+                if verbose:
+                    console.print(f"  Firefox profile: [dim]{ff_dir}[/dim]")
+
+    if os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") == "1":
+        if has_profile:
+            console.print(
+                "  Headless auth: [yellow]disabled[/yellow] "
+                "(NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1; run 'nlm login' to clear lingering browser profile)"
+            )
+        else:
+            console.print(
+                "  Headless auth: [dim]disabled[/dim] "
+                "(NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1; ephemeral browser profile clean)"
+            )
+    elif has_profile:
         console.print("  Headless auth: [green]available[/green] (saved Google login)")
     else:
         console.print("  Headless auth: [yellow]not available[/yellow] (no saved profile)")

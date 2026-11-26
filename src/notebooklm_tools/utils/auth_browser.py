@@ -1,5 +1,6 @@
 """Browser/backend selection for interactive and headless authentication."""
 
+import contextlib
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ from notebooklm_tools.core.credential_store import CredentialStoreError
 from notebooklm_tools.core.exceptions import AuthenticationError
 from notebooklm_tools.utils.config import (
     get_config,
+    get_home_dir,
     get_profile_dir,
     get_storage_dir,
     validate_profile_name,
@@ -233,6 +235,7 @@ def cleanup_ephemeral_browser_profile(
         _is_snap_browser,
         get_chrome_path,
         get_snap_common_dir,
+        has_live_mapped_chrome,
     )
 
     if reused_existing:
@@ -243,24 +246,49 @@ def cleanup_ephemeral_browser_profile(
         return [], []
 
     validate_profile_name(profile_name, strict=False)
+    if has_live_mapped_chrome(profile_name):
+        return [], []
+
     storage_dir = get_storage_dir()
-    candidates: list[Path] = [
+    raw_candidates: list[Path] = [
         storage_dir / "chrome-profiles" / profile_name,
         storage_dir / "firefox-profiles" / profile_name,
     ]
     if profile_name == "default":
-        candidates.append(storage_dir / "chrome-profile")
+        raw_candidates.append(storage_dir / "chrome-profile")
 
     chrome_path = get_chrome_path()
     if chrome_path and _is_snap_browser(chrome_path):
         snap_common = get_snap_common_dir(chrome_path)
         if snap_common is not None:
-            candidates.append(snap_common / "notebooklm-mcp-cli" / "chrome-profiles" / profile_name)
+            raw_candidates.append(
+                snap_common / "notebooklm-mcp-cli" / "chrome-profiles" / profile_name
+            )
+    for snap_name in ("chromium", "google-chrome"):
+        raw_candidates.append(
+            get_home_dir()
+            / "snap"
+            / snap_name
+            / "common"
+            / "notebooklm-mcp-cli"
+            / "chrome-profiles"
+            / profile_name
+        )
+
+    candidates: list[Path] = list(dict.fromkeys(raw_candidates))
 
     removed: list[Path] = []
     leftover: list[Path] = []
     for target in candidates:
-        if not target.exists():
+        if not target.exists() and not target.is_symlink():
+            continue
+        if target.is_symlink():
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            if not target.exists() and not target.is_symlink():
+                removed.append(target)
+            else:
+                leftover.append(target)
             continue
         for _ in range(25):
             shutil.rmtree(target, ignore_errors=True)
