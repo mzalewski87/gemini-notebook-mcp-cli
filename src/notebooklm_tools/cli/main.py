@@ -485,6 +485,33 @@ def _close_login_chrome() -> None:
         terminate_chrome()
 
 
+def _maybe_cleanup_ephemeral_browser_profile(
+    profile: str,
+    *,
+    managed_browser_backend: str,
+    reused_existing: bool = False,
+) -> None:
+    """Remove managed browser user-data-dir when NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1."""
+    if managed_browser_backend not in {"chromium_cdp", "firefox_profile"}:
+        return
+    from notebooklm_tools.utils.auth_browser import cleanup_ephemeral_browser_profile
+
+    removed, leftover = cleanup_ephemeral_browser_profile(
+        profile,
+        reused_existing=reused_existing,
+    )
+    if removed:
+        console.print(
+            "[green]✓[/green] Cleared ephemeral browser profile "
+            "(NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1)."
+        )
+    for path in leftover:
+        console.print(
+            f"[yellow]Warning:[/yellow] Could not fully remove browser profile directory "
+            f"'{path}' — close any lingering browser process and delete it manually."
+        )
+
+
 @login_app.callback(invoke_without_command=True)
 def login_callback(
     ctx: typer.Context,
@@ -651,16 +678,17 @@ def login_callback(
         except (NLMError, ClientAuthenticationError):
             pass
 
+    launched_local_chrome = False
+    managed_browser_backend = ""
+    managed_browser_name = ""
+    reused_existing_browser = False
+
     try:
         from notebooklm_tools.utils.cdp import (
             extract_cookies_via_cdp,
             extract_cookies_via_existing_cdp,
             terminate_chrome,
         )
-
-        launched_local_chrome = False
-        managed_browser_backend = ""
-        managed_browser_name = ""
 
         # Default cdp_url for the builtin provider — used to detect when the
         # user explicitly passes their own --cdp-url value.
@@ -861,7 +889,8 @@ def login_callback(
                 )
                 launched_local_chrome = True
 
-        if result.get("reused_existing"):
+        reused_existing_browser = bool(result.get("reused_existing"))
+        if reused_existing_browser:
             console.print(
                 f"[yellow]Warning:[/yellow] Connected to an already-running {managed_browser_name} instance. "
                 "Profile isolation may not apply — verify the account is correct."
@@ -894,6 +923,11 @@ def login_callback(
         if launched_local_chrome:
             console.print(f"[dim]Closing {managed_browser_name}...[/dim]")
             terminate_chrome()
+        _maybe_cleanup_ephemeral_browser_profile(
+            profile,
+            managed_browser_backend=managed_browser_backend,
+            reused_existing=reused_existing_browser,
+        )
 
         console.print("\n[green]✓[/green] Successfully authenticated!")
         console.print(f"  Profile: {profile}")
@@ -942,6 +976,7 @@ def login_callback(
                         clear_profile=True,
                     )
                     launched_local_chrome = True
+                reused_existing_browser = bool(result.get("reused_existing"))
 
                 cookies = result["cookies"]
                 csrf_token = result.get("csrf_token", "")
@@ -968,6 +1003,11 @@ def login_callback(
                 if launched_local_chrome:
                     console.print(f"[dim]Closing {managed_browser_name}...[/dim]")
                     terminate_chrome()
+                _maybe_cleanup_ephemeral_browser_profile(
+                    profile,
+                    managed_browser_backend=managed_browser_backend,
+                    reused_existing=reused_existing_browser,
+                )
 
                 console.print("\n[green]✓[/green] Successfully authenticated!")
                 console.print(f"  Profile: {profile}")
@@ -983,22 +1023,44 @@ def login_callback(
                 if not choice.is_new:
                     _maybe_prompt_protect_mode(profile)
             except NLMError as retry_err:
+                _close_login_chrome()
+                _maybe_cleanup_ephemeral_browser_profile(
+                    profile,
+                    managed_browser_backend=managed_browser_backend,
+                    reused_existing=reused_existing_browser,
+                )
                 console.print(f"\n[red]Error on retry:[/red] {retry_err.message}")
                 if retry_err.hint:
                     console.print(f"\n[dim]Hint: {retry_err.hint}[/dim]")
                 raise typer.Exit(1) from retry_err
         else:
+            _close_login_chrome()
+            _maybe_cleanup_ephemeral_browser_profile(
+                profile,
+                managed_browser_backend=managed_browser_backend,
+                reused_existing=reused_existing_browser,
+            )
             console.print(f"\n[red]Error:[/red] {e.message}")
             console.print(f"\n[yellow]Hint:[/yellow] {e.hint}")
             raise typer.Exit(1) from e
     except NLMError as e:
         _close_login_chrome()
+        _maybe_cleanup_ephemeral_browser_profile(
+            profile,
+            managed_browser_backend=managed_browser_backend,
+            reused_existing=reused_existing_browser,
+        )
         console.print(f"\n[red]Error:[/red] {e.message}")
         if e.hint:
             console.print(f"\n[dim]Hint: {e.hint}[/dim]")
         raise typer.Exit(1) from e
     except KeyboardInterrupt:
         _close_login_chrome()
+        _maybe_cleanup_ephemeral_browser_profile(
+            profile,
+            managed_browser_backend=managed_browser_backend,
+            reused_existing=reused_existing_browser,
+        )
         console.print("\n[yellow]Login cancelled.[/yellow]")
         raise typer.Exit(130) from None
 

@@ -6,7 +6,7 @@ This guide explains how to authenticate with Gemini Notebook (formerly Google No
 > ## 🛡️ Security & Account Scoping Notice (Read Before Authenticating)
 >
 > - **No Scoped OAuth API (`HIGH 1`):** Consumer/Workspace web Gemini Notebook has no public OAuth 2.0/2.1 API with NotebookLM-only scopes. `nlm login` captures `.google.com` account-wide session cookies (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `__Secure-*PSID*`). Whoever holds those cookies has **full access to Gmail, Google Drive, Google Docs, Google Calendar, and any Workspace or Google Cloud admin consoles** belonging to that account.
-> - **Mandatory Dedicated Account Policy:** Authenticate **ONLY with a dedicated, isolated Google account** holding **no corporate mail or Drive data** and **no Workspace or Cloud admin roles** — never sign in with your primary corporate account. Never host this MCP server centrally for multiple users (every caller acts as the single signed-in Google account).
+> - **Account Scoping & Workspace SSO (Okta) Policy:** Authenticate **either** with a **dedicated, isolated Google account** (holding no corporate mail or Drive data and no Workspace or Cloud admin roles) **or** with an **InfoSec-approved Google Workspace SSO account** (e.g., Okta IdP → `notebooklm.google.com`, standard non-admin user) operated strictly with `NLM_AUTH_STORAGE=protected`, `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` (which disables headless browser relaunches **and automatically deletes the temporary managed Chromium/Firefox profile directory right after `nlm login` extracts `*.google.com` cookies**, preventing Okta/IdP SSO cookies from lingering on disk), and MCP sharing/export tools disabled. Never sign in with a Workspace Super Admin or Cloud Organization Admin account, and never host this MCP server centrally for multiple users (every caller acts as the single signed-in Google account).
 > - **Protected Storage Enforced by Default (`NLM_AUTH_STORAGE=protected`):** New profiles encrypt cookies at rest using AES-256-GCM (`credentials.enc`) with the key stored in the OS keystore (macOS Keychain, Windows Credential Manager, Linux SecretService), and **fail closed** if the keystore is unavailable unless `--storage file` is explicitly requested in the CLI. In `protected` mode, no plaintext `cookies.json` or root `auth.json` mirror is written.
 > - **Hardened Auth & MCP Surface Controls:**
 >   - `save_auth_tokens` is **removed from the MCP tool surface** (`MEDIUM 4`) so a prompt-injected model cannot swap the active Google account or solicit raw DevTools `Cookie` headers in chat. Use `nlm login` in a terminal instead.
@@ -215,10 +215,11 @@ fails, so a scheduler can react. Example launchd/cron keep-alive (every 30 min):
 > In addition, headless authentication automatically falls back to an OS-assigned ephemeral
 > port if default DevTools ports (e.g. 9222/9223) are occupied or conflict.
 
-> **Disabling the refresh:** Some Google Workspace accounts have their session
+> **Disabling the refresh (recommended for Workspace SSO / Okta):** Some Google Workspace accounts have their session
 > revoked server-side whenever the saved browser profile is relaunched (issue
 > #330). Set `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` to turn off both the
 > automatic browser self-heal and browser-based `nlm auth refresh` on those accounts.
+> When `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` is set during `nlm login` (and `NOTEBOOKLM_RPC_TRANSPORT=cdp` is not active), `nlm` also **automatically deletes the temporary managed Chromium/Firefox profile directory** (`~/.notebooklm-mcp-cli/chrome-profiles/<name>` / `firefox-profiles/<name>`) immediately after saving `*.google.com` cookies to `credentials.enc` (or on login timeout/cancel), ensuring IdP/SSO cookies (such as Okta) do not remain on disk.
 > `nlm auth refresh --http-only` remains available: it forces HTTP transport even
 > when `NOTEBOOKLM_RPC_TRANSPORT=cdp` is configured. It saves candidates only
 > after a valid authenticated API response. It cannot renew browser-dependent
@@ -478,7 +479,7 @@ User-configured scheduler jobs (`launchd`, `cron`, Windows Task Scheduler runnin
 
 - **What it protects against:** Backups, cloud sync folders (Dropbox, iCloud, Google Drive), accidental sharing of repository or storage directories, and other tools or scripts that read files from disk.
 - **What it does NOT protect against:** Other code running as your user account on the same computer (any process running under your user session can request the key from the OS keystore).
-- **Other credential surfaces:** Protected mode secures `notebooklm-mcp-cli`'s stored credentials. It does not alter browser profiles (`chrome-profiles/`, Firefox SQLite databases), manual `cookies.txt` exports left on disk, `NOTEBOOKLM_COOKIES` environment variables in shell configs, legacy `~/.notebooklm-mcp/auth.json` files, or authenticated debug artifacts (`debug_page.html`).
+- **Other credential surfaces:** Protected mode secures `notebooklm-mcp-cli`'s stored credentials. When headless refresh is enabled, managed browser profiles (`chrome-profiles/`, Firefox SQLite databases) remain on disk; set `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` during `nlm login` (recommended for Okta / Workspace SSO) to automatically wipe those temporary browser profile directories after cookie extraction. Protected mode also does not alter manual `cookies.txt` exports left on disk, `NOTEBOOKLM_COOKIES` environment variables in shell configs, legacy `~/.notebooklm-mcp/auth.json` files, or authenticated debug artifacts (`debug_page.html`).
 
 ### Environment Override (`NLM_AUTH_STORAGE`)
 
@@ -702,9 +703,9 @@ No action required from users.
 
 ## Security Notes
 
-- Authenticate **only** with a dedicated, isolated Google account holding no corporate mail/Drive data and no Workspace/Cloud admin roles (`HIGH 1`)
+- Authenticate with either a dedicated, isolated Google account (no corporate mail/Drive data, no admin roles) or an InfoSec-approved non-admin Google Workspace SSO (e.g., Okta) account with `NLM_AUTH_STORAGE=protected`, `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1`, and sharing/export tools disabled (`HIGH 1`)
 - New profiles encrypt credentials at rest in `~/.notebooklm-mcp-cli/profiles/<name>/credentials.enc` (`NLM_AUTH_STORAGE=protected`); migrate any legacy plaintext profile via `nlm auth storage set protected` and verify `cookies.json` / root `auth.json` are removed
-- Note that managed browser profile directories (`~/.notebooklm-mcp-cli/chrome-profile*` and Firefox profiles) retain a live browser session when headless refresh is used; exclude `~/.notebooklm-mcp-cli/` from cloud sync and unencrypted backups
+- Managed browser profile directories (`~/.notebooklm-mcp-cli/chrome-profile*` and `firefox-profiles/*`) are automatically wiped after `nlm login` when `NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1` is set; if headless refresh is left enabled, exclude `~/.notebooklm-mcp-cli/` from cloud sync and unencrypted backups
 - Never pass `NOTEBOOKLM_COOKIES` in MCP client JSON configs (rejected by default in MCP mode), and never paste raw `Cookie` headers into AI chat windows
 - Never share `credentials.enc`, `cookies.json`, or `auth.json` files or commit credentials to version control
 - The `cookies.txt` file in the repo is a template — never commit real cookies

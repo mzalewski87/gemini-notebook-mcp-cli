@@ -1,11 +1,20 @@
 """Browser/backend selection for interactive and headless authentication."""
 
 import json
+import os
+import shutil
+import time
+from pathlib import Path
 from typing import Any
 
 from notebooklm_tools.core.credential_store import CredentialStoreError
 from notebooklm_tools.core.exceptions import AuthenticationError
-from notebooklm_tools.utils.config import get_config, get_profile_dir
+from notebooklm_tools.utils.config import (
+    get_config,
+    get_profile_dir,
+    get_storage_dir,
+    validate_profile_name,
+)
 
 CHROMIUM_BROWSER_KEYS = {
     "auto",
@@ -202,3 +211,64 @@ def run_headless_auth(
     if raise_on_error and first_failure is not None:
         raise first_failure
     return None
+
+
+def cleanup_ephemeral_browser_profile(
+    profile_name: str = "default",
+    *,
+    reused_existing: bool = False,
+) -> tuple[list[Path], list[Path]]:
+    """Remove managed browser profile directories when headless refresh is disabled.
+
+    Returns ``(removed_dirs, leftover_dirs)``.
+    When ``NOTEBOOKLM_DISABLE_HEADLESS_REFRESH=1`` is set (and the experimental
+    ``NOTEBOOKLM_RPC_TRANSPORT=cdp`` mode is not active), saved browser profiles
+    are never used after cookie extraction. Removing the temporary Chromium or
+    Firefox user-data directory immediately after ``nlm login`` prevents IdP/SSO
+    cookies (for example Okta session cookies) and unencrypted browser databases
+    from lingering on disk alongside ``credentials.enc``.
+    """
+    from notebooklm_tools.core.cdp_transport import cdp_transport_enabled
+    from notebooklm_tools.utils.cdp import (
+        _is_snap_browser,
+        get_chrome_path,
+        get_snap_common_dir,
+    )
+
+    if reused_existing:
+        return [], []
+    if os.environ.get("NOTEBOOKLM_DISABLE_HEADLESS_REFRESH") != "1":
+        return [], []
+    if cdp_transport_enabled():
+        return [], []
+
+    validate_profile_name(profile_name, strict=False)
+    storage_dir = get_storage_dir()
+    candidates: list[Path] = [
+        storage_dir / "chrome-profiles" / profile_name,
+        storage_dir / "firefox-profiles" / profile_name,
+    ]
+    if profile_name == "default":
+        candidates.append(storage_dir / "chrome-profile")
+
+    chrome_path = get_chrome_path()
+    if chrome_path and _is_snap_browser(chrome_path):
+        snap_common = get_snap_common_dir(chrome_path)
+        if snap_common is not None:
+            candidates.append(snap_common / "notebooklm-mcp-cli" / "chrome-profiles" / profile_name)
+
+    removed: list[Path] = []
+    leftover: list[Path] = []
+    for target in candidates:
+        if not target.exists():
+            continue
+        for _ in range(25):
+            shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                removed.append(target)
+                break
+            time.sleep(0.1)
+        else:
+            if target.exists():
+                leftover.append(target)
+    return removed, leftover
