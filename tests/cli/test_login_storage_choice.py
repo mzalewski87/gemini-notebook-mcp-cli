@@ -71,16 +71,20 @@ def test_env_override_wins_without_asking(monkeypatch):
     assert main._choose_storage_mode("work", None).mode == "protected"
 
 
-def test_non_interactive_is_plain_without_asking(monkeypatch):
+def test_non_interactive_is_protected_when_keystore_available_without_asking(monkeypatch):
     monkeypatch.setattr(main, "_is_terminal", lambda: False)
     _never_ask(monkeypatch)
-    assert main._choose_storage_mode("work", None) == main.StorageChoice("file", False, True)
+    assert main._choose_storage_mode("work", None) == main.StorageChoice("protected", False, True)
 
 
-def test_ssh_or_headless_is_plain_without_asking(monkeypatch):
+def test_ssh_or_headless_fails_closed_unless_storage_file_flag_passed(monkeypatch, capsys):
     monkeypatch.setattr(f"{ST}.is_desktop_session", lambda: False)
     _never_ask(monkeypatch)
-    assert main._choose_storage_mode("work", None).mode == "file"
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("work", None)
+    assert exc.value.exit_code == 1
+    assert "--storage file" in capsys.readouterr().out
+    assert main._choose_storage_mode("work", "file").mode == "file"
 
 
 @pytest.mark.parametrize("name", ["john@work.com", "my work"])
@@ -98,37 +102,54 @@ def test_unprotectable_name_can_stay_plain_under_its_own_name(monkeypatch):
     assert choice == main.StorageChoice("file", True, True)
 
 
-def test_unprotectable_name_but_keystore_locked_falls_back_to_plain(monkeypatch, capsys):
+def test_unprotectable_name_but_keystore_locked_fails_closed(monkeypatch, capsys):
     _answer(monkeypatch, 1)
     monkeypatch.setattr(f"{ST}.keystore_available", lambda: False)
-    choice = main._choose_storage_mode("my work", None)
-    assert choice == main.StorageChoice("file", False, True)
-    assert "keystore isn't available" in capsys.readouterr().out
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("my work", None)
+    assert exc.value.exit_code == 1
+    assert "--storage file" in capsys.readouterr().out
 
 
-def test_unprotectable_name_with_no_usable_suggestion_is_plain_without_asking(monkeypatch, capsys):
+def test_unprotectable_name_with_no_usable_suggestion_fails_closed_without_asking(
+    monkeypatch, capsys
+):
     _never_ask(monkeypatch)
-    assert main._choose_storage_mode("@@@", None) == main.StorageChoice("file", False, True)
-    assert "can't be used for protected storage" in capsys.readouterr().out
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("@@@", None)
+    assert exc.value.exit_code == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert "can't be used with protected storage" in out
+    assert "--storage file" in out
 
 
-def test_unprotectable_name_non_interactive_stays_plain_silently(monkeypatch):
+def test_unprotectable_name_non_interactive_fails_closed_without_flag(monkeypatch, capsys):
     monkeypatch.setattr(main, "_is_terminal", lambda: False)
     _never_ask(monkeypatch)
-    assert main._choose_storage_mode("my work", None) == main.StorageChoice("file", False, True)
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("my work", None)
+    assert exc.value.exit_code == 1
+    assert "--storage file" in capsys.readouterr().out
+    assert main._choose_storage_mode("my work", "file") == main.StorageChoice("file", False, True)
 
 
 def test_suggested_name_that_already_exists_is_not_offered(monkeypatch):
     AuthManager("my-work").save_profile(cookies={"SID": "w"}, email="w@example.com")
     _never_ask(monkeypatch)
-    assert main._choose_storage_mode("my work", None).mode == "file"
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("my work", None)
+    assert exc.value.exit_code == 1
+    assert main._choose_storage_mode("my work", "file").mode == "file"
 
 
-def test_picked_protected_but_keystore_locked_falls_back_unrecorded(monkeypatch, capsys):
+def test_picked_protected_but_keystore_locked_fails_closed_unrecorded(monkeypatch, capsys):
     _answer(monkeypatch, 1)
     monkeypatch.setattr(f"{ST}.keystore_available", lambda: False)
-    assert main._choose_storage_mode("work", None) == main.StorageChoice("file", False, True)
-    assert "keystore isn't available" in capsys.readouterr().out
+    with pytest.raises(typer.Exit) as exc:
+        main._choose_storage_mode("work", None)
+    assert exc.value.exit_code == 1
+    assert get_protect_answer("work") is None
+    assert "--storage file" in capsys.readouterr().out
 
 
 # --- the real prompt (no typer.prompt stub) -----------------------------------

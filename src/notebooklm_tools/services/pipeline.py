@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 from ..core.client import NotebookLMClient
 from ..utils.config import get_storage_dir
@@ -19,7 +19,7 @@ from .errors import ValidationError
 PIPELINES_DIR = "pipelines"
 
 # Built-in pipeline templates
-BUILTIN_PIPELINES = {
+BUILTIN_PIPELINES: dict[str, dict[str, Any]] = {
     "ingest-and-podcast": {
         "name": "ingest-and-podcast",
         "description": "Add a URL source, query for summary, then generate audio podcast",
@@ -128,9 +128,9 @@ def _validate_pipeline_name(name: str) -> str:
     return name
 
 
-def _substitute_vars(params: dict, variables: dict[str, str]) -> dict:
+def _substitute_vars(params: dict[str, Any], variables: dict[str, str]) -> dict[str, Any]:
     """Replace $VARIABLE placeholders in params with actual values."""
-    result = {}
+    result: dict[str, Any] = {}
     for key, value in params.items():
         if isinstance(value, str) and value.startswith("$"):
             var_name = value[1:]  # strip $
@@ -147,7 +147,7 @@ def _execute_step(
     client: NotebookLMClient,
     notebook_id: str,
     action: str,
-    params: dict,
+    params: dict[str, Any],
 ) -> Any:
     """Execute a single pipeline step."""
     if action == "source_add":
@@ -185,6 +185,14 @@ def _execute_step(
         return notebooks_service.create_notebook(client, title)
 
     elif action == "notebook_delete":
+        confirm_val = params.get("confirm")
+        is_confirmed = confirm_val is True or (
+            isinstance(confirm_val, str) and confirm_val.strip().lower() == "true"
+        )
+        if not is_confirmed:
+            raise ValidationError(
+                "notebook_delete in a pipeline requires confirm=true in step params."
+            )
         return notebooks_service.delete_notebook(client, notebook_id)
 
     else:
@@ -280,7 +288,7 @@ def pipeline_run(
     }
 
 
-def _load_pipeline(name: str) -> dict | None:
+def _load_pipeline(name: str) -> dict[str, Any] | None:
     """Load a pipeline by name. Checks builtin first, then user-defined."""
     _validate_pipeline_name(name)
 
@@ -342,7 +350,7 @@ def pipeline_list() -> list[PipelineInfo]:
 def pipeline_create(
     name: str,
     description: str,
-    steps: list[dict],
+    steps: list[dict[str, Any]],
 ) -> PipelineInfo:
     """Create a user-defined pipeline.
 

@@ -1,8 +1,10 @@
 """Research tools - Deep research and source discovery."""
 
+from typing import Any
+
 from ...services import ServiceError
 from ...services import research as research_service
-from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool
+from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool, untrusted
 
 
 @logged_tool()
@@ -88,7 +90,12 @@ def research_status(
             max_wait=max_wait,
             auto_import=auto_import,
         )
-        return dict(result)
+        payload: dict[str, Any] = dict(result)
+        origin = f"research:{payload.get('task_id') or notebook_id}"
+        payload["report"] = untrusted(payload.get("report", ""), origin)
+        payload["sources"] = untrusted(payload.get("sources", []), origin)
+        payload["untrusted_content"] = True
+        return payload
     except ServiceError as e:
         return error_result(e.user_message, hint=e.hint)
     except Exception as e:

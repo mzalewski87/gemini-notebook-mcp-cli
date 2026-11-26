@@ -198,7 +198,7 @@ class TestPipelineRun:
             yaml.dump(
                 {
                     "name": "delete-test",
-                    "steps": [{"action": "notebook_delete", "params": {}}],
+                    "steps": [{"action": "notebook_delete", "params": {"confirm": True}}],
                 }
             )
         )
@@ -206,6 +206,28 @@ class TestPipelineRun:
         result = pipeline_run(mock_client, "nb-001", "delete-test")
         assert result["succeeded"] == 1
         mock_notebooks.delete_notebook.assert_called_once_with(mock_client, "nb-001")
+
+    @patch("notebooklm_tools.services.pipeline.notebooks_service")
+    def test_run_notebook_delete_without_confirm_fails(
+        self, mock_notebooks, mock_client, pipelines_dir
+    ):
+        import yaml
+
+        pipeline_dir = pipelines_dir / "pipelines"
+        pipeline_dir.mkdir(parents=True, exist_ok=True)
+        (pipeline_dir / "delete-unconfirmed.yaml").write_text(
+            yaml.dump(
+                {
+                    "name": "delete-unconfirmed",
+                    "steps": [{"action": "notebook_delete", "params": {}}],
+                }
+            )
+        )
+
+        result = pipeline_run(mock_client, "nb-001", "delete-unconfirmed")
+        assert result["failed"] == 1
+        assert "confirm=true" in (result["steps"][0]["error"] or "")
+        mock_notebooks.delete_notebook.assert_not_called()
 
     @patch("notebooklm_tools.services.pipeline.chat_service")
     def test_run_with_variables(self, mock_chat, mock_client, pipelines_dir):

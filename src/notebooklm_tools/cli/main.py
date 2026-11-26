@@ -5,7 +5,7 @@ import logging
 import os
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, NamedTuple, TypeVar, cast
 
 import typer
 
@@ -119,23 +119,35 @@ def _auth_failure_from_result(result: Any) -> Exception:
 
     reason = result.reason or "unknown"
     if reason == "no_tokens":
-        return AuthenticationError(
-            "No saved credentials found.",
-            hint="Run 'nlm login' to authenticate.",
+        return cast(
+            Exception,
+            AuthenticationError(
+                "No saved credentials found.",
+                hint="Run 'nlm login' to authenticate.",
+            ),
         )
     if reason == "expired":
-        return AuthenticationError(
-            "Credentials have expired.",
-            hint="Run 'nlm login' to re-authenticate.",
+        return cast(
+            Exception,
+            AuthenticationError(
+                "Credentials have expired.",
+                hint="Run 'nlm login' to re-authenticate.",
+            ),
         )
     if reason.startswith("network_error"):
-        return AuthenticationError(
-            f"Could not reach NotebookLM ({reason}).",
-            hint="Check your connection and try again — your saved credentials may still be valid.",
+        return cast(
+            Exception,
+            AuthenticationError(
+                f"Could not reach NotebookLM ({reason}).",
+                hint="Check your connection and try again — your saved credentials may still be valid.",
+            ),
         )
-    return AuthenticationError(
-        f"Authentication check failed ({reason}).",
-        hint="Run 'nlm login' to re-authenticate.",
+    return cast(
+        Exception,
+        AuthenticationError(
+            f"Authentication check failed ({reason}).",
+            hint="Run 'nlm login' to re-authenticate.",
+        ),
     )
 
 
@@ -252,11 +264,20 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
     """Decide plain vs protected BEFORE the browser opens. Writes nothing to disk."""
     from notebooklm_tools.services import auth_storage as st
     from notebooklm_tools.services.auth import AuthManager
-    from notebooklm_tools.utils.config import get_auth_storage_mode
+    from notebooklm_tools.utils.config import get_auth_storage_mode, get_profile_dir
 
     exists = AuthManager(profile).profile_exists()
     env = os.environ.get("NLM_AUTH_STORAGE", "").strip().lower() or None
-    current = get_auth_storage_mode(profile) if (exists or env) else None
+    if env:
+        current: str | None = get_auth_storage_mode(profile)
+    elif exists:
+        pdir = get_profile_dir(profile, create=False)
+        if (pdir / "storage-mode.json").exists() or (pdir / "credentials.enc").exists():
+            current = get_auth_storage_mode(profile)
+        else:
+            current = "file"
+    else:
+        current = None
     label = {"file": "plain", "protected": "protected"}
 
     if storage_flag is not None:
@@ -299,18 +320,49 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
         return StorageChoice(flag, False, not exists)
 
     if exists or env:
+        if not exists and str(current) == "protected":
+            problem = st.protected_name_problem(profile)
+            if problem:
+                console.print(f"[red]Error:[/red] {problem}")
+                suggestion = st.suggest_protected_name(profile)
+                if suggestion:
+                    console.print(
+                        f"To use protected storage, run again with --profile {suggestion}"
+                    )
+                raise typer.Exit(1)
+            if not st.keystore_available():
+                console.print(
+                    "[red]Error:[/red] Cannot use protected storage: your OS keystore is locked "
+                    "or unavailable. Unlock it (or run from your desktop session) and retry, "
+                    "or explicitly pass --storage file."
+                )
+                raise typer.Exit(1)
         return StorageChoice(str(current), False, not exists)
     if not _is_terminal() or not st.is_desktop_session():
-        return StorageChoice("file", False, True)
+        problem = st.protected_name_problem(profile)
+        if problem:
+            console.print(
+                f"[red]Error:[/red] {problem} "
+                "Choose a valid profile name or explicitly pass --storage file."
+            )
+            raise typer.Exit(1)
+        if not st.is_desktop_session() or not st.keystore_available():
+            console.print(
+                "[red]Error:[/red] Cannot use protected storage: your OS keystore is locked "
+                "or unavailable in this session. Unlock your keystore (or run from your "
+                "desktop session) and retry, or explicitly pass --storage file."
+            )
+            raise typer.Exit(1)
+        return StorageChoice("protected", False, True)
     if st.protected_name_problem(profile):
         suggestion = st.suggest_protected_name(profile)
         if suggestion is None:
             console.print(
-                f"[dim]The name '{profile}' can't be used for protected storage "
-                "(use letters, numbers, - _ . only), so this login will be saved as a "
-                "plain file.[/dim]"
+                f"[red]Error:[/red] The name '{profile}' can't be used with protected storage "
+                "(use letters, numbers, - _ . only). Choose a valid profile name or "
+                "explicitly pass --storage file."
             )
-            return StorageChoice("file", False, True)
+            raise typer.Exit(1)
         console.print(
             f"\n[bold]The name '{profile}' can't be used with protected storage[/bold] "
             "(letters, numbers, - _ . only)."
@@ -324,10 +376,11 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
             return StorageChoice("file", True, True)
         if not st.keystore_available():
             console.print(
-                "Your OS keystore isn't available right now, so this login will be saved as a "
-                "plain file. You can protect it later with: nlm setup"
+                "[red]Error:[/red] Cannot use protected storage: your OS keystore is locked "
+                "or unavailable. Unlock your keystore (or run from your desktop session) and "
+                "retry, or explicitly pass --storage file."
             )
-            return StorageChoice("file", False, True)
+            raise typer.Exit(1)
         console.print(f"Using profile name '{suggestion}'.")
         return StorageChoice("protected", True, True, suggestion)
 
@@ -339,10 +392,11 @@ def _choose_storage_mode(profile: str, storage_flag: str | None) -> StorageChoic
     answer = _choose_1_or_2()
     if answer == 1 and not st.keystore_available():
         console.print(
-            "Your OS keystore isn't available right now, so this login will be saved as a "
-            "plain file. You can protect it later with: nlm setup"
+            "[red]Error:[/red] Cannot use protected storage: your OS keystore is locked "
+            "or unavailable. Unlock your keystore (or run from your desktop session) and "
+            "retry, or explicitly pass --storage file."
         )
-        return StorageChoice("file", False, True)
+        raise typer.Exit(1)
     return StorageChoice("protected" if answer == 1 else "file", True, True)
 
 
@@ -573,9 +627,7 @@ def login_callback(
             raise typer.Exit(1) from e
         return
 
-    from notebooklm_tools.utils.config import get_auth_storage_mode
-
-    if get_auth_storage_mode(profile) == "protected":
+    if choice.mode == "protected":
         from notebooklm_tools.services.auth_storage import CredentialStore
 
         store = CredentialStore()

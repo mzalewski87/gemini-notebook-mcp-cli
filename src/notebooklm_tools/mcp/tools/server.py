@@ -1,6 +1,7 @@
 """Server tools - Server info and version checking."""
 
 import json
+import os
 import threading
 import time
 import urllib.request
@@ -18,11 +19,13 @@ _version_cache: tuple[float, str | None] | None = None
 
 
 def _fetch_latest_pypi_version() -> str | None:
-    """Fetch the latest version from PyPI.
+    """Fetch the latest version from PyPI when NOTEBOOKLM_CHECK_UPDATES=1.
 
     Returns:
-        Latest version string or None if fetch fails.
+        Latest version string or None if disabled or fetch fails.
     """
+    if os.environ.get("NOTEBOOKLM_CHECK_UPDATES") != "1":
+        return None
     try:
         url = "https://pypi.org/pypi/notebooklm-mcp-cli/json"
         req = urllib.request.Request(url, headers={"User-Agent": "notebooklm-mcp-cli"})
@@ -41,11 +44,17 @@ def _fetch_latest_pypi_version() -> str | None:
 def _get_latest_pypi_version() -> str | None:
     """Return the latest PyPI version with bounded process-local caching.
 
+    Outbound PyPI checks are opt-in via ``NOTEBOOKLM_CHECK_UPDATES=1`` so the
+    server makes zero external version-check requests by default.
+
     Successful lookups are reused for 24 hours. Failed lookups are cached for
     five minutes so an offline long-lived MCP server does not pay the two-second
     network timeout on every server_info() call.
     """
     global _version_cache
+
+    if os.environ.get("NOTEBOOKLM_CHECK_UPDATES") != "1":
+        return None
 
     def _cached_value(now: float) -> tuple[bool, str | None]:
         cached = _version_cache

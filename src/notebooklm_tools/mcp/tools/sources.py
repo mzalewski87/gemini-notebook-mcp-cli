@@ -1,8 +1,10 @@
 """Source tools - Source management with consolidated source_add."""
 
+from typing import Any
+
 from ...services import ServiceError, ValidationError
 from ...services import sources as sources_service
-from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool
+from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool, untrusted
 
 
 def _normalize_source_validation_error(message: str) -> str:
@@ -238,12 +240,14 @@ def source_describe(source_id: str) -> ResultDict:
     Args:
         source_id: Source UUID
 
-    Returns: summary (markdown with **bold** keywords), keywords list
+    Returns: summary (untrusted wrapper around markdown with **bold** keywords), keywords list
     """
     try:
         client = get_client()
         result = sources_service.describe_source(client, source_id)
-        return {"status": "success", **result}
+        payload: dict[str, Any] = dict(result)
+        payload["summary"] = untrusted(payload.get("summary", ""), f"source:{source_id}")
+        return {"status": "success", "untrusted_content": True, **payload}
     except ServiceError as e:
         return error_result(e.user_message, hint=e.hint)
     except Exception as e:
@@ -268,7 +272,7 @@ def source_get_content(
         wait_timeout: Maximum seconds to wait when ``wait`` is enabled
         poll_interval: Seconds between readiness checks
 
-    Returns: content (str), title (str), source_type (str), char_count (int)
+    Returns: content (untrusted wrapper dict), title (str), source_type (str), char_count (int)
     """
     try:
         client = get_client()
@@ -279,7 +283,9 @@ def source_get_content(
             wait_timeout=wait_timeout,
             poll_interval=poll_interval,
         )
-        return {"status": "success", **result}
+        payload: dict[str, Any] = dict(result)
+        payload["content"] = untrusted(payload.get("content", ""), f"source:{source_id}")
+        return {"status": "success", "untrusted_content": True, **payload}
     except ServiceError as e:
         return error_result(e.user_message, hint=e.hint)
     except Exception as e:

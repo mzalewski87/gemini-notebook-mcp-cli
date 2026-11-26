@@ -18,8 +18,9 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlparse
 
 from httpx import Client, HTTPTransport
@@ -134,7 +135,7 @@ def _cdp_http_base(port: int) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def _summarize_browser_startup_failure(process: subprocess.Popen | None) -> str | None:
+def _summarize_browser_startup_failure(process: subprocess.Popen[bytes] | None) -> str | None:
     """Best-effort summary when the launched browser exits before CDP is ready."""
     if process is None or process.poll() is None:
         return None
@@ -207,7 +208,7 @@ def _pid_is_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-def _read_port_map() -> dict[str, dict]:
+def _read_port_map() -> dict[str, dict[str, Any]]:
     """Read the port map, pruning entries whose PIDs are no longer alive.
 
     Returns:
@@ -223,7 +224,7 @@ def _read_port_map() -> dict[str, dict]:
         return {}
 
     # Prune stale entries (dead PIDs)
-    alive: dict[str, dict] = {}
+    alive: dict[str, dict[str, Any]] = {}
     changed = False
     for port_str, entry in data.items():
         pid = entry.get("pid")
@@ -241,7 +242,7 @@ def _read_port_map() -> dict[str, dict]:
     return alive
 
 
-def _save_port_map(data: dict[str, dict]) -> None:
+def _save_port_map(data: dict[str, dict[str, Any]]) -> None:
     """Write port map to disk with restrictive permissions from creation."""
     map_file = _get_port_map_file()
     try:
@@ -959,7 +960,7 @@ def _get_profile_dir_for_launch(chrome_path: str, profile_name: str = "default")
 
 def launch_chrome_process(
     port: int = CDP_DEFAULT_PORT, headless: bool = False, profile_name: str = "default"
-) -> subprocess.Popen | None:
+) -> subprocess.Popen[bytes] | None:
     """Launch Chrome and return process handle."""
     chrome_path = get_chrome_path()
     if not chrome_path:
@@ -1006,7 +1007,7 @@ def launch_chrome_process(
 
 
 # Module-level Chrome state for termination and reconnection
-_chrome_process: subprocess.Popen | None = None
+_chrome_process: subprocess.Popen[bytes] | None = None
 _chrome_port: int | None = None
 
 
@@ -1022,7 +1023,9 @@ def launch_chrome(
     return _chrome_process is not None
 
 
-def terminate_chrome(process: subprocess.Popen | None = None, port: int | None = None) -> bool:
+def terminate_chrome(
+    process: subprocess.Popen[bytes] | None = None, port: int | None = None
+) -> bool:
     """Terminate the Chrome process launched by this module.
 
     This releases the profile lock so headless auth can work later.
@@ -1135,11 +1138,12 @@ def close_profile_owned_cdp_browser(cdp_url: str, profile_name: str = "default")
         return False
 
 
-def _fetch_cdp_version(port: int, *, timeout: int = 5) -> dict | None:
+def _fetch_cdp_version(port: int, *, timeout: int = 5) -> dict[str, Any] | None:
     """Fetch /json/version from a CDP endpoint, returning parsed JSON or None."""
     try:
         response = httpx_client.get(f"{_cdp_http_base(port)}/json/version", timeout=timeout)
-        return response.json()
+        data = response.json()
+        return cast(dict[str, Any], data) if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -1157,16 +1161,17 @@ def get_debugger_url(
     return None
 
 
-def get_pages_by_cdp_url(cdp_http_url: str) -> list[dict]:
+def get_pages_by_cdp_url(cdp_http_url: str) -> list[dict[str, Any]]:
     """Get list of open pages from an arbitrary CDP HTTP endpoint."""
     try:
         response = httpx_client.get(f"{cdp_http_url}/json", timeout=5)
-        return response.json()
+        data = response.json()
+        return cast(list[dict[str, Any]], data) if isinstance(data, list) else []
     except Exception:
         return []
 
 
-def find_or_create_notebooklm_page_by_cdp_url(cdp_http_url: str) -> dict | None:
+def find_or_create_notebooklm_page_by_cdp_url(cdp_http_url: str) -> dict[str, Any] | None:
     """Find an existing NotebookLM page or create one on a given CDP endpoint."""
     pages = get_pages_by_cdp_url(cdp_http_url)
 
@@ -1182,7 +1187,7 @@ def find_or_create_notebooklm_page_by_cdp_url(cdp_http_url: str) -> dict | None:
             timeout=15,
         )
         if response.status_code == 200 and response.text.strip():
-            return response.json()
+            return cast(dict[str, Any], response.json())
         _logger.debug("Failed to create page via PUT /json/new?url: HTTP %s", response.status_code)
     except Exception as e:
         _logger.debug("Exception creating page via PUT /json/new?url: %s", e)
@@ -1190,11 +1195,11 @@ def find_or_create_notebooklm_page_by_cdp_url(cdp_http_url: str) -> dict | None:
     try:
         response = httpx_client.put(f"{cdp_http_url}/json/new", timeout=10)
         if response.status_code == 200 and response.text.strip():
-            page = response.json()
-            ws_url = _normalize_ws_url(page.get("webSocketDebuggerUrl"))
+            created_page = cast(dict[str, Any], response.json())
+            ws_url = _normalize_ws_url(created_page.get("webSocketDebuggerUrl"))
             if ws_url:
                 navigate_to_url(ws_url, get_notebooklm_url())
-            return page
+            return created_page
         _logger.debug(
             "Failed to create blank page via PUT /json/new: HTTP %s", response.status_code
         )
@@ -1215,13 +1220,13 @@ def find_or_create_notebooklm_page_by_cdp_url(cdp_http_url: str) -> dict | None:
     return None
 
 
-def find_or_create_notebooklm_page(port: int = CDP_DEFAULT_PORT) -> dict | None:
+def find_or_create_notebooklm_page(port: int = CDP_DEFAULT_PORT) -> dict[str, Any] | None:
     """Find an existing NotebookLM page or create a new one."""
     return find_or_create_notebooklm_page_by_cdp_url(_cdp_http_base(port))
 
 
 @contextlib.contextmanager
-def _cdp_websocket_without_proxy_env():
+def _cdp_websocket_without_proxy_env() -> Iterator[None]:
     """Unset HTTP proxy env vars for this CDP WebSocket connect only.
 
     ``websocket-client`` reads ``HTTP_PROXY`` / ``HTTPS_PROXY`` whenever
@@ -1255,11 +1260,11 @@ def _cdp_websocket_without_proxy_env():
 def execute_cdp_command(
     ws_url: str,
     method: str,
-    params: dict | None = None,
+    params: dict[str, Any] | None = None,
     *,
     retry: bool = True,
     response_timeout: float = 30,
-) -> dict:
+) -> dict[str, Any]:
     """Execute a CDP command via WebSocket.
 
     Args:
@@ -1318,7 +1323,8 @@ def execute_cdp_command(
                     continue
                 if "error" in response:
                     raise RuntimeError(f"CDP command '{method}' failed: {response['error']}")
-                return response.get("result", {})
+                res = response.get("result", {})
+                return cast(dict[str, Any], res) if isinstance(res, dict) else {}
         except websocket.WebSocketTimeoutException as err:
             _reset_cached_ws_unlocked()
             raise TimeoutError(
@@ -1329,17 +1335,71 @@ def execute_cdp_command(
             raise
 
 
-def get_page_cookies(ws_url: str) -> list[dict]:
-    """Get all cookies for the page via CDP.
+GOOGLE_COOKIE_URLS: list[str] = [
+    "https://notebooklm.google.com/",
+    "https://notebook.google.com/",
+    "https://notebooklm.cloud.google.com/",
+    "https://notebook.cloud.google.com/",
+    "https://vertexaisearch.cloud.google.com/",
+    "https://accounts.google.com/",
+]
 
-    This is the key function that avoids keychain access!
-    Uses Network.getAllCookies CDP command to get cookies for all domains.
+ESSENTIAL_GOOGLE_COOKIES: frozenset[str] = frozenset(
+    {
+        "SID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "SAPISID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "OSID",
+        "__Secure-OSID",
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "SIDCC",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+    }
+)
+
+
+def _filter_google_cookies(
+    cookies: list[dict[str, Any]], *, essential_only: bool = True
+) -> list[dict[str, Any]]:
+    """Retain only Google-domain cookies (and essential auth cookies when requested)."""
+    from notebooklm_tools.utils.browser import _is_google
+
+    filtered: list[dict[str, Any]] = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        raw_domain = str(cookie.get("domain") or "").strip()
+        if raw_domain and not _is_google(raw_domain):
+            continue
+        if essential_only and cookie.get("name") not in ESSENTIAL_GOOGLE_COOKIES:
+            continue
+        filtered.append(cookie)
+    return filtered
+
+
+def get_page_cookies(ws_url: str) -> list[dict[str, Any]]:
+    """Get Google session cookies for NotebookLM via URL-scoped CDP Network.getCookies.
+
+    Scopes cookie retrieval strictly to Google NotebookLM and Accounts URLs and
+    filters results to Google domains and essential auth cookies (HIGH 1, LOW 3).
 
     Returns:
-        List of cookie objects (dicts) including name, value, domain, path, etc.
+        List of filtered cookie objects (dicts).
     """
-    result = execute_cdp_command(ws_url, "Network.getAllCookies")
-    return result.get("cookies", [])
+    result = execute_cdp_command(
+        ws_url,
+        "Network.getCookies",
+        {"urls": list(GOOGLE_COOKIE_URLS)},
+    )
+    return _filter_google_cookies(result.get("cookies", []), essential_only=True)
 
 
 def get_page_html(ws_url: str) -> str:
@@ -1348,12 +1408,12 @@ def get_page_html(ws_url: str) -> str:
     result = execute_cdp_command(
         ws_url, "Runtime.evaluate", {"expression": "document.documentElement.outerHTML"}
     )
-    return result.get("result", {}).get("value", "")
+    return str(result.get("result", {}).get("value", ""))
 
 
-def get_document_root(ws_url: str) -> dict:
+def get_document_root(ws_url: str) -> dict[str, Any]:
     """Get the document root node."""
-    return execute_cdp_command(ws_url, "DOM.getDocument")["root"]
+    return cast(dict[str, Any], execute_cdp_command(ws_url, "DOM.getDocument")["root"])
 
 
 def query_selector(ws_url: str, node_id: int, selector: str) -> int | None:
@@ -1368,7 +1428,7 @@ def get_current_url(ws_url: str) -> str:
     """Get the current page URL."""
     execute_cdp_command(ws_url, "Runtime.enable")
     result = execute_cdp_command(ws_url, "Runtime.evaluate", {"expression": "window.location.href"})
-    return result.get("result", {}).get("value", "")
+    return str(result.get("result", {}).get("value", ""))
 
 
 def navigate_to_url(ws_url: str, url: str) -> None:
@@ -1459,7 +1519,7 @@ def extract_email(html: str) -> str:
             # Filter out common false positives
             if "@google.com" not in match and "@gstatic" not in match:  # noqa: SIM102
                 if "@" in match and "." in match.split("@")[-1]:
-                    return match
+                    return str(match)
     return ""
 
 
@@ -1773,7 +1833,7 @@ def extract_cookies_from_page(
             current_url = get_current_url(ws_url)
             if is_logged_in(current_url):
                 html = get_page_html(ws_url)
-                cookies = get_page_cookies(ws_url)
+                cookies = _filter_google_cookies(get_page_cookies(ws_url), essential_only=True)
                 csrf_token = extract_csrf_token(html)
                 if csrf_token and validate_cookies(cookies):
                     break
@@ -1953,12 +2013,23 @@ def _run_headless_auth_unlocked(
         AuthTokens if successful, None if failed or no saved login
     """
     # Import here to avoid circular imports
-    from notebooklm_tools.core.auth import AuthTokens, save_tokens_to_cache, validate_cookies
+    from notebooklm_tools.core.auth import (
+        AuthManager,
+        AuthTokens,
+        save_tokens_to_cache,
+        validate_cookies,
+    )
     from notebooklm_tools.core.credential_store import CredentialStoreError
-    from notebooklm_tools.utils.config import get_auth_storage_mode
+    from notebooklm_tools.utils.config import get_auth_storage_mode, get_profile_dir
 
-    # Preflight store availability for protected profile before launching browser
-    if get_auth_storage_mode(profile_name) == "protected":
+    # Preflight store availability for an existing/configured protected profile before launching browser
+    existing_profile_dir = get_profile_dir(profile_name, create=False)
+    has_protected_profile = (
+        os.environ.get("NLM_AUTH_STORAGE", "").strip().lower() == "protected"
+        or (existing_profile_dir / "storage-mode.json").exists()
+        or AuthManager(profile_name).profile_exists()
+    ) and get_auth_storage_mode(profile_name) == "protected"
+    if has_protected_profile:
         from notebooklm_tools.core.credential_store import (
             BackendUnavailableError,
             CredentialStore,
@@ -1982,7 +2053,7 @@ def _run_headless_auth_unlocked(
             )
         return None
 
-    chrome_process: subprocess.Popen | None = None
+    chrome_process: subprocess.Popen[bytes] | None = None
     chrome_was_running = False
 
     try:
@@ -2073,8 +2144,8 @@ def _run_headless_auth_unlocked(
                 )
             return None
 
-        # Keep the raw list so per-domain values survive profile storage.
-        cookies_list = get_page_cookies(ws_url)
+        # Keep only Google-domain essential cookies so unrelated browser sessions are never persisted.
+        cookies_list = _filter_google_cookies(get_page_cookies(ws_url), essential_only=True)
 
         if not validate_cookies(cookies_list):
             if raise_on_error:

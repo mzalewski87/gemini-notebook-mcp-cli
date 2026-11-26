@@ -133,8 +133,10 @@ def test_subprocess_direct_keyring_access_fails_closed():
     assert "RealCredentialStoreAccessAttemptedError" in res.stderr
 
 
-def test_e2e_isolation_forces_file_mode():
-    """E2E runs and defaults must resolve to file mode to guarantee no migration/deletion."""
+def test_e2e_isolation_forces_file_mode(monkeypatch):
+    """New profiles default to protected without opening OS store; E2E env override forces file mode."""
     from notebooklm_tools.utils.config import get_auth_storage_mode
 
+    assert get_auth_storage_mode("default") == "protected"
+    monkeypatch.setenv("NLM_AUTH_STORAGE", "file")
     assert get_auth_storage_mode("default") == "file"

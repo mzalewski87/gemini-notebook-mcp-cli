@@ -219,7 +219,15 @@ def test_report_rejects_unknown_action():
 
 
 def test_report_get_keeps_success_envelope():
-    service = {"artifact_id": "rep", "status": "completed", "parse_status": "ok", "elements": []}
+    from notebooklm_tools.mcp.tools._utils import untrusted
+
+    service = {
+        "artifact_id": "rep",
+        "status": "completed",
+        "parse_status": "ok",
+        "markdown": "# Report body",
+        "elements": [],
+    }
     with (
         patch(f"{_MCP}.get_client", return_value=MagicMock()),
         patch(f"{_MCP}.notebooks_service.notebook_url", return_value="url"),
@@ -229,6 +237,8 @@ def test_report_get_keeps_success_envelope():
     assert result["status"] == "success"
     assert result["artifact_status"] == "completed"
     assert result["parse_status"] == "ok"
+    assert result["untrusted_content"] is True
+    assert result["markdown"] == untrusted("# Report body", "report:rep")
 
 
 def test_report_elements_passes_wait_and_content():

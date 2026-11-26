@@ -42,7 +42,7 @@ class AuthTokens:
     extracted_at: float = 0.0
     revision: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "cookies": self.cookies,
             "csrf_token": self.csrf_token,
@@ -54,7 +54,7 @@ class AuthTokens:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "AuthTokens":
+    def from_dict(cls, data: dict[str, Any]) -> "AuthTokens":
         return cls(
             cookies=data["cookies"],
             csrf_token=data.get("csrf_token", ""),
@@ -253,16 +253,18 @@ def save_tokens_to_cache(
     expected_revision: str | None = None,
     force: bool = True,
     expected_file_fingerprint: str | None = None,
+    email: str | None = None,
 ) -> str | None:
     """Save tokens to a profile and mirror the configured default to auth.json in file mode.
 
     Takes the profile lock first to serialize with concurrent migrations or saves.
-    Writes root mirror only for file-mode configured default profile.
+    Writes root mirror only for file-mode configured default profile (never in protected mode).
     Propagates all errors without swallowing.
     """
     from notebooklm_tools.core.auth_migration import get_raw_on_disk_storage_mode
     from notebooklm_tools.core.credential_store import get_profile_lock
     from notebooklm_tools.utils.config import (
+        get_auth_storage_mode,
         get_base_default_profile,
         get_config,
         get_profile_dir,
@@ -273,6 +275,19 @@ def save_tokens_to_cache(
 
     with get_profile_lock(target_profile):
         disk_mode = get_raw_on_disk_storage_mode(target_profile)
+        if (
+            disk_mode != "protected"
+            and (get_profile_dir(target_profile, create=False) / "credentials.enc").exists()
+            and not (get_profile_dir(target_profile, create=False) / "cookies.json").exists()
+            and not (get_profile_dir(target_profile, create=False) / "auth.json").exists()
+        ):
+            disk_mode = "protected"
+
+        env_protected = os.environ.get("NLM_AUTH_STORAGE", "").strip().lower() == "protected"
+        allow_root_mirror = (
+            disk_mode == "file" and not env_protected and target_profile == default_profile
+        )
+
         # File-mode profiles have no encrypted envelope revision. Compare the
         # complete saved auth state while holding the same profile write lock.
         if disk_mode == "file" and expected_file_fingerprint is not None:
@@ -296,8 +311,9 @@ def save_tokens_to_cache(
             else:
                 raise StaleRevisionError(target_profile, expected_revision, None)
 
-        if disk_mode == "file" and target_profile == default_profile:
-            root_cache = get_cache_path()
+        root_cache = get_cache_path()
+        root_data: dict[str, Any] = {}
+        if allow_root_mirror:
             # The root cache is a legacy mirror, never an authority over an
             # existing profile. Reject a stale mirror being written back even
             # when force=True (which only bypasses account replacement checks).
@@ -319,10 +335,10 @@ def save_tokens_to_cache(
                 "session_id": tokens.session_id or "",
                 "build_label": tokens.build_label or "",
                 "base_host": tokens.base_host or "",
-                "email": "",
+                "email": email or "",
             }
             meta_path = get_profile_dir(target_profile, create=False) / "metadata.json"
-            if meta_path.exists():
+            if not root_data["email"] and meta_path.exists():
                 with contextlib.suppress(Exception):
                     m = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(m, dict) and m.get("email"):
@@ -333,15 +349,31 @@ def save_tokens_to_cache(
             cookies=tokens.cookies,
             csrf_token=tokens.csrf_token or None,
             session_id=tokens.session_id or None,
+            email=email,
             build_label=tokens.build_label or None,
             base_host=tokens.base_host or None,
             force=force,
             expected_revision=expected_revision,
         )
         # Publish the legacy root mirror only after the canonical profile save
-        # succeeds. A rejected or failed profile write must not publish tokens.
-        if disk_mode == "file" and target_profile == default_profile:
+        # succeeds and NEVER when storage mode is protected.
+        if (
+            allow_root_mirror
+            and get_auth_storage_mode(target_profile) == "file"
+            and get_raw_on_disk_storage_mode(target_profile) == "file"
+        ):
             _atomic_write_json(root_cache, root_data)
+        elif (
+            target_profile == default_profile
+            and (
+                disk_mode == "protected"
+                or get_raw_on_disk_storage_mode(target_profile) == "protected"
+            )
+            and root_cache.exists()
+            and not root_cache.is_symlink()
+        ):
+            with contextlib.suppress(OSError):
+                root_cache.unlink()
 
     if not silent:
         logger.info(f"Auth tokens cached for profile '{target_profile}'")
@@ -423,7 +455,7 @@ def extract_session_id_from_page(html: str) -> str | None:
 # - Caching allows the MCP to start without browser interaction
 
 
-def parse_cookies_from_chrome_format(cookies_list: list[dict]) -> dict[str, str]:
+def parse_cookies_from_chrome_format(cookies_list: list[dict[str, Any]]) -> dict[str, str]:
     """Parse cookies from Chrome DevTools format to simple dict."""
     result = {}
     for cookie in cookies_list:
@@ -462,7 +494,7 @@ class Profile:
     def __init__(
         self,
         name: str,
-        cookies: list[dict] | dict[str, str],
+        cookies: list[dict[str, Any]] | dict[str, str],
         csrf_token: str | None = None,
         session_id: str | None = None,
         email: str | None = None,
@@ -483,7 +515,7 @@ class Profile:
         self.browser_backend = browser_backend
         self.revision = revision
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Convert profile to dictionary for serialization."""
         return {
             "name": self.name,
@@ -499,7 +531,7 @@ class Profile:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Profile":
+    def from_dict(cls, data: dict[str, Any]) -> "Profile":
         """Create profile from dictionary."""
         from datetime import datetime
 
@@ -615,6 +647,14 @@ class AuthManager:
             # let it propagate so callers distinguish missing key, locked backend, corrupt ciphertext.
             payload = store.read_credentials(self.profile_name)
             if payload is None:
+                if (self.profile_dir / "credentials.enc").exists():
+                    raise AuthenticationError(
+                        message=(
+                            f"Failed to load protected profile '{self.profile_name}': "
+                            "installation identity is missing or inaccessible."
+                        ),
+                        hint="Run 'nlm login' or 'nlm auth storage relocate' to restore access.",
+                    )
                 raise ProfileNotFoundError(self.profile_name)
 
             from notebooklm_tools.core.credential_store import get_envelope_revision
@@ -671,7 +711,7 @@ class AuthManager:
 
     def save_profile(
         self,
-        cookies: list[dict] | dict[str, str],
+        cookies: list[dict[str, Any]] | dict[str, str],
         csrf_token: str | None = None,
         session_id: str | None = None,
         email: str | None = None,
@@ -907,7 +947,7 @@ class AuthManager:
         profile = self.load_profile()
         return _flatten_cookie_input(profile.cookies)
 
-    def get_raw_cookies(self) -> list[dict] | dict[str, str]:
+    def get_raw_cookies(self) -> list[dict[str, Any]] | dict[str, str]:
         """Get raw cookies (list or dict)."""
         profile = self.load_profile()
         return profile.cookies
@@ -1048,11 +1088,11 @@ _PAGE_FETCH_HEADERS = {
 
 
 def _fetch_notebooklm_homepage(
-    cookies: dict[str, str] | list[dict],
+    cookies: dict[str, str] | list[dict[str, Any]],
     *,
     timeout: float = 12.0,
     base_url: str | None = None,
-):
+) -> Any:
     """Minimal, isolated homepage fetch used for the live auth check.
 
     Returns the final response after redirects. Callers decide what the

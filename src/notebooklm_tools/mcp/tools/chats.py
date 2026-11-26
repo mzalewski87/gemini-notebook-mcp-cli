@@ -1,6 +1,12 @@
 """MCP tools for notebook chat sessions."""
 
-from notebooklm_tools.mcp.tools._utils import ResultDict, error_result, get_client, logged_tool
+from notebooklm_tools.mcp.tools._utils import (
+    ResultDict,
+    error_result,
+    get_client,
+    logged_tool,
+    untrusted,
+)
 from notebooklm_tools.services import chats
 
 
@@ -41,13 +47,15 @@ def chat_get(
     try:
         conv_id = conversation_id if conversation_id else None
         data = chats.get_chat_session(notebook=notebook_id, conversation_id=conv_id)
+        origin = f"chat:{data['notebook_id']}:{data['conversation_id']}"
         return {
             "status": "success",
+            "untrusted_content": True,
             "notebook_id": data["notebook_id"],
             "notebook_title": data["notebook_title"],
             "conversation_id": data["conversation_id"],
             "turn_count": data["turn_count"],
-            "transcript": data["transcript"],
+            "transcript": untrusted(data["transcript"], origin),
         }
     except Exception as e:
         return error_result(str(e))
@@ -71,12 +79,14 @@ def chat_export(
         data = chats.export_chat_session(
             notebook=notebook_id, conversation_id=conv_id, format=format
         )
+        origin = f"chat:{data['notebook_id']}:{data['conversation_id']}"
         return {
             "status": "success",
+            "untrusted_content": True,
             "notebook_id": data["notebook_id"],
             "conversation_id": data["conversation_id"],
             "format": data["format"],
-            "content": data["content"],
+            "content": untrusted(data["content"], origin),
         }
     except Exception as e:
         return error_result(str(e))

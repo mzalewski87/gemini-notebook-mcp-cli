@@ -1,8 +1,17 @@
 """Cross-notebook tools — query across multiple notebooks."""
 
+from typing import Any
+
 from ...services import cross_notebook as cross_notebook_service
 from ...services.errors import ServiceError
-from ._utils import ResultDict, error_result, get_client, logged_tool
+from ._utils import (
+    ResultDict,
+    _redact_local_paths,
+    error_result,
+    get_client,
+    logged_tool,
+    untrusted,
+)
 
 
 @logged_tool()
@@ -41,7 +50,27 @@ def cross_notebook_query(
             all_notebooks=all,
         )
 
-        return {"status": "success", **result}
+        payload: dict[str, Any] = dict(result)
+        raw_results = payload.get("results")
+        if isinstance(raw_results, list):
+            wrapped_results: list[Any] = []
+            for item in raw_results:
+                if isinstance(item, dict):
+                    entry: dict[str, Any] = dict(item)
+                    nb_id = entry.get("notebook_id") or "unknown"
+                    if entry.get("error") is None:
+                        entry["answer"] = untrusted(entry.get("answer", ""), f"notebook:{nb_id}")
+                        entry["untrusted_content"] = True
+                    elif isinstance(entry.get("error"), str):
+                        entry["error"] = _redact_local_paths(entry["error"])
+                    wrapped_results.append(entry)
+                else:
+                    wrapped_results.append(item)
+            payload["results"] = wrapped_results
+        if "answer" in payload:
+            payload["answer"] = untrusted(payload["answer"], "cross_notebook_query")
+
+        return {"status": "success", "untrusted_content": True, **payload}
     except ServiceError as e:
         return error_result(e.user_message, hint=e.hint)
     except Exception as e:

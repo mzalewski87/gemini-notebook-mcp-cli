@@ -316,7 +316,7 @@ def check_migration_sources() -> dict[str, list[Path]]:
         - auth_files: list of existing auth.json files
         - aliases: list of existing alias files
     """
-    result = {
+    result: dict[str, list[Path]] = {
         "chrome_profiles": [],
         "auth_files": [],
         "aliases": [],
@@ -614,13 +614,22 @@ def validate_profile_name(profile_name: str, strict: bool = True) -> None:
                 )
 
 
+ALLOW_PLAINTEXT_COOKIES_ENV = "NOTEBOOKLM_ALLOW_PLAINTEXT_COOKIES_ENV"
+
+
+def is_plaintext_cookies_env_allowed() -> bool:
+    """Return True only when plaintext NOTEBOOKLM_COOKIES env auth is explicitly opted in."""
+    return os.environ.get(ALLOW_PLAINTEXT_COOKIES_ENV, "").strip() == "1"
+
+
 def get_auth_storage_mode(profile_name: str = "default") -> str:
     """Get effective storage mode ('protected' or 'file') for a profile.
 
     Resolution order:
       1. NLM_AUTH_STORAGE environment variable (process override, invalid fails closed).
-      2. Profile's storage-mode.json marker file (missing means file, corrupt fails closed).
-      3. Default 'file'.
+      2. Profile's storage-mode.json marker file (corrupt fails closed).
+      3. Legacy plaintext credential files already present on disk ('file' for upgraded installs).
+      4. Default 'protected' (AES-GCM + OS keystore) for new profiles without opening OS keystore.
     """
     validate_profile_name(profile_name, strict=False)
 
@@ -634,10 +643,20 @@ def get_auth_storage_mode(profile_name: str = "default") -> str:
         return mode
 
     # 2. Profile marker
-    profile_dir = (get_storage_dir() / "profiles") / profile_name
+    storage_dir = get_storage_dir()
+    try:
+        profile_dir = get_profile_dir(profile_name, create=False)
+    except TypeError:
+        profile_dir = get_profile_dir(profile_name)
     marker_path = profile_dir / "storage-mode.json"
     if not marker_path.exists():
-        return "file"
+        if (profile_dir / "credentials.enc").exists():
+            return "protected"
+        if (profile_dir / "cookies.json").exists() or (profile_dir / "auth.json").exists():
+            return "file"
+        if profile_name == get_base_default_profile() and (storage_dir / "auth.json").exists():
+            return "file"
+        return "protected"
 
     try:
         data = json.loads(marker_path.read_text(encoding="utf-8"))

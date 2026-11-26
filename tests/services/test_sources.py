@@ -1,6 +1,7 @@
 """Tests for services.sources module."""
 
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -118,18 +119,29 @@ class TestAddSource:
         call_args = mock_client.add_drive_source.call_args
         assert call_args[0][3] == "application/vnd.google-apps.presentation"
 
-    def test_add_file_source(self, mock_client):
-        result = add_source(mock_client, "nb-1", "file", file_path="/tmp/doc.pdf")
+    def test_add_file_source(self, mock_client, monkeypatch, tmp_path):
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
+        result = add_source(mock_client, "nb-1", "file", file_path=str(tmp_path / "doc.pdf"))
         assert result["source_type"] == "file"
         assert result["source_id"] == "src-4"
 
-    def test_add_file_source_is_unrestricted_without_allowlist(self, mock_client, monkeypatch):
+    def test_add_file_source_uses_default_upload_root_without_allowlist(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         monkeypatch.delenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", raising=False)
+        upload_dir = tmp_path / "default-uploads"
+        upload_dir.mkdir()
+        monkeypatch.setenv("NOTEBOOKLM_UPLOAD_DIR", str(upload_dir))
 
-        add_source(mock_client, "nb-1", "file", file_path="/outside/doc.pdf")
+        outside_path = str(tmp_path / "outside" / "doc.pdf")
+        with pytest.raises(ValidationError, match="outside allowed directories"):
+            add_source(mock_client, "nb-1", "file", file_path=outside_path)
+        mock_client.add_file.assert_not_called()
 
+        inside_path = str(upload_dir / "doc.pdf")
+        add_source(mock_client, "nb-1", "file", file_path=inside_path)
         mock_client.add_file.assert_called_once_with(
-            "nb-1", "/outside/doc.pdf", wait=False, wait_timeout=120.0
+            "nb-1", inside_path, wait=False, wait_timeout=120.0
         )
 
     def test_add_file_source_rejects_path_outside_configured_allowlist(
@@ -168,13 +180,19 @@ class TestAddSource:
             "nb-1", str(file_path), wait=False, wait_timeout=120.0
         )
 
-    def test_add_file_source_without_title_does_not_rename(self, mock_client):
+    def test_add_file_source_without_title_does_not_rename(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         """When no title is supplied, we must not call rename_source."""
-        add_source(mock_client, "nb-1", "file", file_path="/tmp/doc.pdf")
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
+        add_source(mock_client, "nb-1", "file", file_path=str(tmp_path / "doc.pdf"))
         mock_client.rename_source.assert_not_called()
 
-    def test_add_file_source_with_title_renames_after_upload(self, mock_client):
+    def test_add_file_source_with_title_renames_after_upload(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         """A --title supplied with --file must survive upload via rename_source."""
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         mock_client.rename_source.return_value = {
             "id": "src-4",
             "title": "My Custom Title",
@@ -183,13 +201,15 @@ class TestAddSource:
             mock_client,
             "nb-1",
             "file",
-            file_path="/tmp/doc.pdf",
+            file_path=str(tmp_path / "doc.pdf"),
             title="My Custom Title",
         )
         mock_client.rename_source.assert_called_once_with("nb-1", "src-4", "My Custom Title")
         assert result["title"] == "My Custom Title"
 
-    def test_add_file_source_with_title_forces_wait_for_readiness(self, mock_client):
+    def test_add_file_source_with_title_forces_wait_for_readiness(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         """A supplied title must force wait=True on add_file.
 
         The NotebookLM rename RPC races against source registration: if it
@@ -197,12 +217,13 @@ class TestAddSource:
         but the rename silently doesn't apply. Forcing wait on add_file avoids
         this race.
         """
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         mock_client.rename_source.return_value = {"id": "src-4", "title": "My Title"}
         add_source(
             mock_client,
             "nb-1",
             "file",
-            file_path="/tmp/doc.pdf",
+            file_path=str(tmp_path / "doc.pdf"),
             title="My Title",
             wait=False,  # caller didn't ask for wait
         )
@@ -211,18 +232,23 @@ class TestAddSource:
         mock_client.add_file.assert_called_once()
         assert mock_client.add_file.call_args.kwargs["wait"] is True
 
-    def test_add_file_source_without_title_preserves_caller_wait(self, mock_client):
+    def test_add_file_source_without_title_preserves_caller_wait(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         """No title → we don't override the caller's wait preference."""
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         add_source(
             mock_client,
             "nb-1",
             "file",
-            file_path="/tmp/doc.pdf",
+            file_path=str(tmp_path / "doc.pdf"),
             wait=False,
         )
         assert mock_client.add_file.call_args.kwargs["wait"] is False
 
-    def test_add_file_source_rename_failure_does_not_mask_upload(self, mock_client):
+    def test_add_file_source_rename_failure_does_not_mask_upload(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         """If rename fails post-upload, the upload still counts as succeeded.
 
         The returned title reflects what's actually stored in NotebookLM (the
@@ -230,12 +256,13 @@ class TestAddSource:
         means the notebook-side title was never updated. Reporting the
         intended title here would be misleading.
         """
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         mock_client.rename_source.side_effect = RuntimeError("rename boom")
         result = add_source(
             mock_client,
             "nb-1",
             "file",
-            file_path="/tmp/doc.pdf",
+            file_path=(tmp_path / "doc.pdf").as_posix(),
             title="My Custom Title",
         )
         # Upload succeeded despite rename failure.
@@ -244,7 +271,10 @@ class TestAddSource:
         # caller's intended title.
         assert result["title"] == "doc.pdf"
 
-    def test_add_file_source_preserves_path_failure_details(self, mock_client, tmp_path):
+    def test_add_file_source_preserves_path_failure_details(
+        self, mock_client, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         requested_path = tmp_path / "missing.pdf"
         resolved_path = requested_path.resolve()
         mock_client.add_file.side_effect = FileNotFoundError(f"File not found: {resolved_path}")
@@ -263,8 +293,9 @@ class TestAddSource:
         assert "machine running nlm or the MCP server" in error.hint
         assert str(requested_path) in error.hint
 
-    def test_add_file_source_error_does_not_resolve_path_again(self, mock_client):
-        requested_path = "~missing-user/document.pdf"
+    def test_add_file_source_error_does_not_resolve_path_again(self, mock_client, monkeypatch):
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(Path("~").expanduser()))
+        requested_path = "~/document.pdf"
         mock_client.add_file.side_effect = RuntimeError("upload failed")
 
         with pytest.raises(ServiceError) as exc_info:
@@ -272,6 +303,12 @@ class TestAddSource:
 
         assert exc_info.value.user_message == "Could not add file source: upload failed"
         assert requested_path in (exc_info.value.hint or "")
+
+        # Also verify invalid ~user expansion fails cleanly via ServiceError without crashing hint formatting
+        unresolvable_path = "~missing-user/document.pdf"
+        with pytest.raises(ServiceError) as bad_user_exc:
+            add_source(mock_client, "nb-1", "file", file_path=unresolvable_path)
+        assert unresolvable_path in (bad_user_exc.value.hint or "")
 
     def test_invalid_source_type(self, mock_client):
         with pytest.raises(ValidationError, match="Unknown source type"):
@@ -312,13 +349,22 @@ class TestAddSource:
             wait_timeout=60,
         )
 
-    def test_file_processing_failure_preserves_actionable_hint(self, mock_client):
+    def test_file_processing_failure_preserves_actionable_hint(
+        self, mock_client, monkeypatch, tmp_path
+    ):
         from notebooklm_tools.core.exceptions import SourceProcessingError
 
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(tmp_path))
         mock_client.add_file.side_effect = SourceProcessingError("source-failed")
 
         with pytest.raises(ServiceError) as exc_info:
-            add_source(mock_client, "nb-1", "file", file_path="/tmp/failed.txt", wait=True)
+            add_source(
+                mock_client,
+                "nb-1",
+                "file",
+                file_path=str(tmp_path / "failed.txt"),
+                wait=True,
+            )
 
         assert "source-failed" in exc_info.value.user_message
         assert "retained" in exc_info.value.hint

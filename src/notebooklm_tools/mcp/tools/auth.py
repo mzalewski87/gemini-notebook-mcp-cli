@@ -1,11 +1,17 @@
 """Auth tools - Authentication management."""
 
+import contextlib
+import json
 import os
 import time
 import urllib.parse
 from http.cookies import SimpleCookie
 
-from notebooklm_tools.services.errors import AuthenticationError, CredentialStoreError
+from notebooklm_tools.services.errors import (
+    AccountMismatchError,
+    AuthenticationError,
+    CredentialStoreError,
+)
 
 from ._utils import (
     ESSENTIAL_COOKIES,
@@ -36,16 +42,23 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
             get_client()
 
     try:
-        # If NOTEBOOKLM_COOKIES is set in the environment (e.g. claude_desktop_config.json),
-        # it overrides all disk-based auth. Disk reload won't help — the env var wins on
-        # every client re-init. Tell the user exactly what to do instead of lying with "success".
+        # NOTEBOOKLM_COOKIES in MCP client configs exposes plaintext session cookies (MEDIUM 3)
+        # and overrides disk-based auth. Refuse unconditionally in refresh_auth.
         if os.environ.get("NOTEBOOKLM_COOKIES"):
+            from notebooklm_tools.utils.config import is_plaintext_cookies_env_allowed
+
+            if not is_plaintext_cookies_env_allowed():
+                return error_result(
+                    "NOTEBOOKLM_COOKIES is set in your MCP config, which is disabled by default "
+                    "because it stores plaintext Google session cookies (MEDIUM 3). "
+                    "Remove NOTEBOOKLM_COOKIES from your MCP config file and run "
+                    "'nlm login --storage protected' instead."
+                )
             return error_result(
                 "NOTEBOOKLM_COOKIES is set as an environment variable in your MCP config. "
-                "This overrides all other auth sources (auth.json, nlm login, save_auth_tokens). "
-                "To fix: update the cookie value in your MCP config file "
-                "(e.g. claude_desktop_config.json) and restart, "
-                "or remove the NOTEBOOKLM_COOKIES env var and use 'nlm login' instead."
+                "This overrides all other auth sources (nlm login, protected credentials). "
+                "To fix: remove the NOTEBOOKLM_COOKIES env var from your MCP config file "
+                "and use 'nlm login --storage protected' instead."
             )
 
         # Try reloading from disk first
@@ -142,32 +155,37 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
         return error_result(str(e))
 
 
-@logged_tool()
 def save_auth_tokens(
     cookies: str,
     csrf_token: str = "",
     session_id: str = "",
     request_body: str = "",
     request_url: str = "",
+    confirm: bool = False,
 ) -> ResultDict:
-    """Save NotebookLM cookies (FALLBACK method - try `nlm login` first!).
+    """Save NotebookLM cookies locally (not exposed as an MCP tool — MEDIUM 4).
 
-    IMPORTANT FOR AI ASSISTANTS:
-    - First, run `nlm login` via Bash/terminal (automated, preferred)
-    - Only use this tool if the automated CLI fails
-
-    Args:
-        cookies: Cookie header from Chrome DevTools (only needed if CLI fails)
-        csrf_token: Deprecated - auto-extracted
-        session_id: Deprecated - auto-extracted
-        request_body: Optional - contains CSRF if extracting manually
-        request_url: Optional - contains session ID if extracting manually
+    Authenticate interactively in a terminal with `nlm login --storage protected`
+    or import from a local file with `nlm login --manual --file <path>`.
+    Never ask users to paste session cookies into chat conversations.
     """
     try:
+        if not confirm:
+            msg = (
+                "Replacing the signed-in Google account requires explicit user confirmation "
+                "(confirm=True). Prefer running `nlm login` in a terminal."
+            )
+            return error_result(msg, status="confirmation_required", message=msg)
+
         from notebooklm_tools.services.auth import (
+            AuthManager,
             AuthTokens,
-            get_cache_path,
+            resolve_account_email,
             save_tokens_to_cache,
+        )
+        from notebooklm_tools.services.auth_storage import (
+            discard_unsaved_profile,
+            mark_new_profile_protected,
         )
         from notebooklm_tools.utils.config import (
             get_auth_storage_mode,
@@ -217,7 +235,26 @@ def save_auth_tokens(
                 session_id = url_params.get("f.sid", [""])[0]
             build_label = url_params.get("bl", [""])[0]
 
-        # Create and save tokens
+        target_profile = get_config().auth.default_profile
+        manager = AuthManager(target_profile)
+        profile_existed = manager.profile_exists()
+        resolved_email = resolve_account_email(cookie_dict)
+
+        if profile_existed:
+            stored_email: str | None = None
+            meta_file = get_profile_dir(target_profile, create=False) / "metadata.json"
+            if meta_file.exists():
+                with contextlib.suppress(Exception):
+                    meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(meta_data, dict):
+                        stored_email = meta_data.get("email")
+            if stored_email and not resolved_email:
+                return error_result(
+                    "Cannot verify the Google account for the provided cookies against the "
+                    "existing signed-in profile. Run `nlm login` in a terminal instead."
+                )
+
+        # Create and save tokens while preserving the AccountMismatchError guard (force=False)
         tokens = AuthTokens(
             cookies=cookie_dict,
             csrf_token=csrf_token,
@@ -225,20 +262,30 @@ def save_auth_tokens(
             build_label=build_label,
             extracted_at=time.time(),
         )
-        save_tokens_to_cache(tokens)
+
+        marked_protected = False
+        if not profile_existed and get_auth_storage_mode(target_profile) == "protected":
+            mark_new_profile_protected(target_profile)
+            marked_protected = True
+
+        try:
+            save_tokens_to_cache(
+                tokens,
+                profile_name=target_profile,
+                force=False,
+                email=resolved_email,
+            )
+        except BaseException:
+            if marked_protected:
+                discard_unsaved_profile(target_profile)
+            raise
 
         # Reset client so next call uses fresh tokens
         reset_client()
 
-        target_profile = get_config().auth.default_profile
-        if get_auth_storage_mode(target_profile) == "protected":
-            saved_path = get_profile_dir(target_profile, create=False) / "credentials.enc"
-        else:
-            saved_path = get_cache_path()
-
-        # Build status message
+        # Build status message (omit raw local filesystem cache_path — Checklist 8.2)
         if csrf_token and session_id:
-            token_msg = "CSRF token and session ID extracted from network request - no page fetch needed! ⚡"
+            token_msg = "CSRF token and session ID extracted from network request."
         elif csrf_token:
             token_msg = "CSRF token extracted from network request. Session ID will be auto-extracted on first use."
         elif session_id:
@@ -249,10 +296,11 @@ def save_auth_tokens(
         return {
             "status": "success",
             "message": f"Saved {len(cookie_dict)} essential cookies (filtered from {len(all_cookies)}). {token_msg}",
-            "cache_path": str(saved_path),
             "extracted_csrf": bool(csrf_token),
             "extracted_session_id": bool(session_id),
         }
+    except AccountMismatchError as exc:
+        return error_result(exc.message, hint=exc.hint)
     except CredentialStoreError as exc:
         return error_result(
             str(exc),

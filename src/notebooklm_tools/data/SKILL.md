@@ -150,14 +150,7 @@ mcp__gemini-notebook-mcp__refresh_auth(profile="work")
 # or "error". `nlm login` is the only recovery path for "expired".
 ```
 
-Or manually save cookies via MCP (fallback):
-
-```python
-# Extract cookies from Chrome DevTools and save
-mcp__gemini-notebook-mcp__save_auth_tokens(cookies="<cookie_header>")
-```
-
-````
+> **Security Note:** Never ask users to paste session cookies from browser DevTools into chat; always direct them to run `nlm login` in their terminal.
 
 #### CLI Authentication
 

@@ -142,21 +142,19 @@ def test_parity_auto_migrate_if_needed_file_vs_protected(tmp_path, monkeypatch):
         lambda: {"auth_files": [legacy_auth], "aliases": [], "chrome_profiles": []},
     )
 
-    # 1. In default file mode: legacy migration runs
+    # 1. Default mode for fresh storage is protected: legacy plaintext migration is skipped
+    assert get_auth_storage_mode("default") == "protected"
+    actions_prot = auto_migrate_if_needed()
+    assert actions_prot == []
+    assert not (tmp_path / "auth.json").exists()
+
+    # 2. In explicit file mode: legacy migration runs identically to main
+    set_auth_storage_mode("default", "file")
     assert get_auth_storage_mode("default") == "file"
     actions = auto_migrate_if_needed()
     assert len(actions) == 1
     assert "Copy auth tokens" in actions[0]
     assert (tmp_path / "auth.json").exists()
-
-    # Reset
-    (tmp_path / "auth.json").unlink()
-
-    # 2. In protected mode: legacy migration is skipped
-    set_auth_storage_mode("default", "protected")
-    actions_prot = auto_migrate_if_needed()
-    assert actions_prot == []
-    assert not (tmp_path / "auth.json").exists()
 
 
 def test_parity_zero_keystore_access_in_file_mode(tmp_path, monkeypatch):

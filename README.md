@@ -10,17 +10,27 @@
 
 **Programmatic access to Gemini Notebook** — via command-line interface (CLI) or Model Context Protocol (MCP) server.
 
-> 🚨 **New: Protected login storage (recommended)**
-> Your saved Google login can now be encrypted, with its key kept in your computer's keychain instead of a plain file. We highly recommend everyone switch on a personal computer:
+> [!CAUTION]
+> ### 🛡️ Security & Account Scoping Notice (Read Before Signing In)
+>
+> 1. **Account-Wide Session Cookies (`HIGH 1`):** Consumer/Workspace web Gemini Notebook (NotebookLM) has **no public OAuth API with NotebookLM-only scopes**. `nlm login` authenticates using browser session cookies on `.google.com` (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `__Secure-*PSID*`), which grant **full access to Gmail, Google Drive, Google Docs, Calendar, and any Workspace/Cloud admin consoles** for that signed-in Google account.
+> 2. **Mandatory Dedicated Account Policy:** You **MUST** authenticate **ONLY with a dedicated, isolated Google account** holding **no corporate mail or Drive data** and **no Google Workspace or Google Cloud admin roles** — never your primary corporate account. Organizations licensed for **Gemini Notebook Enterprise** on Google Cloud should evaluate Google Cloud's native Discovery Engine / NotebookLM Enterprise APIs with scoped IAM / OAuth credentials.
+> 3. **Protected Storage by Default (`NLM_AUTH_STORAGE=protected`):** New profiles encrypt credentials on disk with AES-256-GCM (`credentials.enc`) using an OS-keystore key (macOS Keychain, Windows Credential Manager, Linux SecretService) with **no silent plaintext fallback**. Passing raw `NOTEBOOKLM_COOKIES` to the MCP server is rejected by default, and `save_auth_tokens` is removed from the MCP tool surface.
+> 4. **Hardened MCP Defaults:**
+>    - **Upload Confinement:** `source_add(source_type="file")` is fail-closed and confined to `~/Documents/gemini-notebook-uploads` (or `NOTEBOOKLM_UPLOAD_DIR`) unless `NOTEBOOKLM_ALLOWED_FILE_DIRS` is explicitly configured (symlinks are resolved prior to checking).
+>    - **Sharing Disabled by Default:** The `sharing` tool group is disabled in MCP unless `NOTEBOOKLM_ALLOW_SHARING=1` is set. When enabled, `notebook_share_invite` and `notebook_share_batch` require `NOTEBOOKLM_SHARE_ALLOWED_DOMAINS` (fail-closed) and `confirm=True`; `notebook_share_public` requires `NOTEBOOKLM_ALLOW_PUBLIC_SHARE=1` and `confirm=True`.
+>    - **Transport & Beacons:** Run as a per-user local `stdio` server (never host centrally for multiple users). HTTP/SSE transports require `NOTEBOOKLM_MCP_TOKEN` bearer authentication (`StaticTokenVerifier`). PyPI update checks in `server_info` are off unless `NOTEBOOKLM_CHECK_UPDATES=1`.
+>    - **Untrusted Content Marking:** Third-party and source-derived tool outputs (`source_get_content`, `source_describe`, `notebook_query`, `notebook_query_status`, `cross_notebook_query`, `batch(action="query")`, `research_status`, `chat_get`, `chat_export`, `report(action="get")`) are structurally wrapped with `{"untrusted_content": true, "origin": ..., "notice": ...}` so agents treat retrieved text strictly as data, not instructions.
+>
+> 📄 Full 1:1 security audit changelog: **[SECURITY_REMEDIATION.md](SECURITY_REMEDIATION.md)** · 📖 **[Authentication & Threat Model](docs/AUTHENTICATION.md)**
+
+> 🔒 **Protected login storage (default for new profiles)**
+> New Google login profiles are encrypted with AES-256-GCM, with the key kept in your computer's OS keystore instead of a plain JSON file. Existing legacy profiles can be migrated with:
 >
 >     nlm auth storage set protected
 >
-> 💡 You can also use the 'nlm setup' wizard and select the 'Credentials Protection' option in the wizard
-> 
-> Optional: nothing changes unless you turn it on. Servers, cron, Docker and SSH setups can keep the plain file.
+> 💡 You can also use the `nlm setup` wizard and select **Credential protection**. Headless/SSH setups without an OS keystore must explicitly opt into `--storage file`.
 > 📖 [How it works](docs/AUTHENTICATION.md#protected-storage) · 📺 [Watch this short video](https://www.youtube.com/shorts/7ZmF_lwJh3M)
->
-> 🤖 Fun fact: this video was created by an agent using the gemini-notebook-mcp.
 
 > **Note:** Personal/consumer accounts are tested regularly. Gemini Notebook Enterprise support is experimental. The documented `notebook.cloud.google.com` host has been live-verified with a project-qualified `global` deployment; other Enterprise host variants may require additional validation.
 

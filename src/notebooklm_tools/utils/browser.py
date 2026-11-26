@@ -60,9 +60,9 @@ def parse_cookies_from_file(file_path: str | Path) -> dict[str, str]:
                 for item in data
                 if isinstance(item, dict) and "name" in item and "value" in item
             ]
-            cookies = flatten_cookies(rows)
-            if cookies:
-                return cookies
+            parsed_cookies = flatten_cookies(rows)
+            if parsed_cookies:
+                return parsed_cookies
     except json.JSONDecodeError:
         pass
 
@@ -188,12 +188,18 @@ def _try_parse_netscape_cookies(content: str) -> dict[str, str] | None:
     return flatten_cookies(rows) if rows else None
 
 
-def flatten_cookies(cookies: dict[str, str] | list[dict[str, Any]]) -> dict[str, str]:
-    """Flatten cookies to a dict, preferring exact ``.google.com`` values.
+def _is_google(domain: str) -> bool:
+    """Return True only when domain is google.com or a subdomain of .google.com."""
+    d = (domain or "").strip().lstrip(".").lower()
+    return d == "google.com" or d.endswith(".google.com")
 
-    Chrome can export the same auth cookie names for multiple Google-owned
-    domains. NotebookLM runs on ``.google.com``, so those values should win when
-    a name appears more than once.
+
+def flatten_cookies(cookies: dict[str, str] | list[dict[str, Any]]) -> dict[str, str]:
+    """Flatten cookies to a dict, filtering out non-Google domains and preferring exact ``.google.com`` values.
+
+    Chrome can export the same auth cookie names for multiple domains. Only
+    ``google.com`` and ``*.google.com`` cookies are retained (LOW 3), and exact
+    ``.google.com`` values win when a name appears more than once.
     """
     if isinstance(cookies, dict):
         return cookies
@@ -205,12 +211,15 @@ def flatten_cookies(cookies: dict[str, str] | list[dict[str, Any]]) -> dict[str,
         value = cookie.get("value")
         if not name or value is None:
             continue
+        raw_domain = str(cookie.get("domain") or "").strip()
+        if raw_domain and not _is_google(raw_domain):
+            continue
         normalized_name = str(name)
-        is_google = (cookie.get("domain") or "").lstrip(".").lower() == "google.com"
-        if normalized_name in google_locked and not is_google:
+        is_exact_google = raw_domain.lstrip(".").lower() == "google.com"
+        if normalized_name in google_locked and not is_exact_google:
             continue
         out[normalized_name] = str(value)
-        if is_google:
+        if is_exact_google:
             google_locked.add(normalized_name)
     return out
 

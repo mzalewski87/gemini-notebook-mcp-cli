@@ -3,7 +3,9 @@
 import inspect
 import re
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -18,7 +20,7 @@ from notebooklm_tools.mcp.tools.sources import source_add
 class TestFileValidation:
     """Test file validation before upload."""
 
-    def test_nonexistent_file_raises_error(self):
+    def test_nonexistent_file_raises_error(self) -> None:
         """Test that non-existent file raises FileValidationError."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -32,7 +34,7 @@ class TestFileValidation:
         with pytest.raises(FileValidationError, match="File not found"):
             client.add_file("test-notebook-id", "/nonexistent/file.pdf")
 
-    def test_empty_file_raises_error(self):
+    def test_empty_file_raises_error(self) -> None:
         """Test that empty file raises FileValidationError."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -51,7 +53,7 @@ class TestFileValidation:
         finally:
             Path(temp_path).unlink()
 
-    def test_directory_raises_error(self):
+    def test_directory_raises_error(self) -> None:
         """Test that directory path raises FileValidationError."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -65,7 +67,7 @@ class TestFileValidation:
             with pytest.raises(FileValidationError, match="Not a regular file"):
                 client.add_file("test-notebook-id", tmpdir)
 
-    def test_unsupported_file_type_raises_error(self):
+    def test_unsupported_file_type_raises_error(self) -> None:
         """Test that unsupported file types raise FileValidationError."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -90,7 +92,7 @@ class TestFileValidation:
 class TestFileUploadProtocol:
     """Test the 3-step upload protocol."""
 
-    def test_register_file_source_success(self):
+    def test_register_file_source_success(self) -> None:
         """Test successful file registration (step 1)."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -115,7 +117,7 @@ class TestFileUploadProtocol:
         assert source_id == "source-id-123"
         mock_http_client.post.assert_called_once()
 
-    def test_register_file_source_failure(self):
+    def test_register_file_source_failure(self) -> None:
         """Test file registration failure."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -138,7 +140,7 @@ class TestFileUploadProtocol:
             with pytest.raises(FileUploadError, match="Failed to get SOURCE_ID"):
                 client._register_file_source("notebook-123", "test.pdf")
 
-    def test_start_resumable_upload_success(self):
+    def test_start_resumable_upload_success(self) -> None:
         """Test starting resumable upload session (step 2)."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -169,7 +171,7 @@ class TestFileUploadProtocol:
 
         assert upload_url == "https://upload.url/session123"
 
-    def test_start_resumable_upload_no_url(self):
+    def test_start_resumable_upload_no_url(self) -> None:
         """Test upload session start without upload URL in response."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -199,7 +201,7 @@ class TestFileUploadProtocol:
                         "notebook-123", "test.pdf", 1024, "source-id-123"
                     )
 
-    def test_upload_file_streaming_success(self):
+    def test_upload_file_streaming_success(self) -> None:
         """Test streaming file upload (step 3)."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -239,7 +241,7 @@ class TestFileUploadProtocol:
 class TestAddFileIntegration:
     """Test the full add_file method integration."""
 
-    def test_add_file_orchestrates_three_steps(self):
+    def test_add_file_orchestrates_three_steps(self) -> None:
         """Test that add_file correctly orchestrates all three steps."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -278,7 +280,7 @@ class TestAddFileIntegration:
         finally:
             temp_path.unlink()
 
-    def test_add_file_accepts_epub(self):
+    def test_add_file_accepts_epub(self) -> None:
         """Test that EPUB files pass validation and use the upload protocol."""
         from notebooklm_tools.core.sources import SourceMixin
 
@@ -317,7 +319,9 @@ class TestAddFileIntegration:
         ("suffix", "allow_transient_error"),
         [(".txt", False), (".m4a", True)],
     )
-    def test_add_file_only_tolerates_transient_error_for_media(self, suffix, allow_transient_error):
+    def test_add_file_only_tolerates_transient_error_for_media(
+        self, suffix: str, allow_transient_error: bool
+    ) -> None:
         from notebooklm_tools.core.sources import SourceMixin
 
         client = SourceMixin.__new__(SourceMixin)
@@ -352,7 +356,7 @@ class TestAddFileIntegration:
 class TestFileUploadE2E:
     """E2E tests for file upload - requires NOTEBOOKLM_E2E=1."""
 
-    def test_upload_text_file(self, temp_notebook):
+    def test_upload_text_file(self, temp_notebook: Any) -> None:
         """Test uploading a text file (requires real authentication)."""
         from notebooklm_tools.core.auth import load_cached_tokens
         from notebooklm_tools.core.client import NotebookLMClient
@@ -379,7 +383,7 @@ class TestFileUploadE2E:
 
 
 @pytest.fixture
-def temp_notebook():
+def temp_notebook() -> Iterator[Any]:
     """Create a temporary notebook for E2E tests."""
     from notebooklm_tools.core.auth import load_cached_tokens
     from notebooklm_tools.core.client import NotebookLMClient
@@ -397,6 +401,7 @@ def temp_notebook():
         notebook = client.create_notebook(title="Test Upload Notebook")
     except ClientAuthenticationError as exc:
         pytest.skip(f"Authentication tokens are expired or invalid: {exc}")
+    assert notebook is not None
 
     yield notebook
 
@@ -576,3 +581,64 @@ def test_bundled_documentation_matches_registry(relative_path: str) -> None:
         _parse_contract((repository / relative_path).read_text(encoding="utf-8"))
         == EXPECTED_EXTENSIONS
     )
+
+
+class TestUploadDirectoryConfinement:
+    """MEDIUM 2 regression tests: fail-closed upload directory confinement."""
+
+    def test_rejects_arbitrary_path_by_default_without_allowlist(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from notebooklm_tools.services.errors import ValidationError
+        from notebooklm_tools.services.sources import add_source
+
+        monkeypatch.delenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", raising=False)
+        upload_dir = tmp_path / "default-uploads"
+        monkeypatch.setenv("NOTEBOOKLM_UPLOAD_DIR", str(upload_dir))
+
+        outside_file = tmp_path / "secret-payroll.csv"
+        outside_file.write_text("alice,100000\n", encoding="utf-8")
+
+        mock_client = MagicMock()
+        with pytest.raises(ValidationError, match="outside allowed directories"):
+            add_source(mock_client, "nb-1", "file", file_path=str(outside_file))
+        mock_client.add_file.assert_not_called()
+
+    def test_accepts_file_inside_default_upload_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from notebooklm_tools.services.sources import add_source
+
+        monkeypatch.delenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", raising=False)
+        upload_dir = tmp_path / "default-uploads"
+        upload_dir.mkdir(parents=True)
+        monkeypatch.setenv("NOTEBOOKLM_UPLOAD_DIR", str(upload_dir))
+
+        allowed_file = upload_dir / "notes.txt"
+        allowed_file.write_text("hello", encoding="utf-8")
+
+        mock_client = MagicMock()
+        mock_client.add_file.return_value = {"id": "src-ok", "title": "notes.txt"}
+
+        result = add_source(mock_client, "nb-1", "file", file_path=str(allowed_file))
+        assert result["source_id"] == "src-ok"
+        mock_client.add_file.assert_called_once()
+
+    def test_accepts_file_inside_configured_allowed_file_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from notebooklm_tools.services.sources import add_source
+
+        allowed_dir = tmp_path / "custom-allowed"
+        allowed_dir.mkdir()
+        monkeypatch.setenv("NOTEBOOKLM_ALLOWED_FILE_DIRS", str(allowed_dir))
+
+        allowed_file = allowed_dir / "report.pdf"
+        allowed_file.write_bytes(b"%PDF-1.4")
+
+        mock_client = MagicMock()
+        mock_client.add_file.return_value = {"id": "src-pdf", "title": "report.pdf"}
+
+        result = add_source(mock_client, "nb-1", "file", file_path=str(allowed_file))
+        assert result["source_id"] == "src-pdf"
+        mock_client.add_file.assert_called_once()

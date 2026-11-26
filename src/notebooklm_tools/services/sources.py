@@ -29,23 +29,28 @@ DRIVE_MIME_TYPES = {
 }
 
 
-def _validate_file_path_allowlist(file_path: str) -> None:
-    configured_dirs = os.environ.get("NOTEBOOKLM_ALLOWED_FILE_DIRS", "")
-    if not configured_dirs:
-        return
+def _default_upload_root() -> Path:
+    return (
+        Path(os.environ.get("NOTEBOOKLM_UPLOAD_DIR", "~/Documents/gemini-notebook-uploads"))
+        .expanduser()
+        .resolve()
+    )
 
-    resolved_path = Path(file_path).expanduser().resolve()
+
+def _validate_file_path_allowlist(file_path: str) -> None:
+    configured = os.environ.get("NOTEBOOKLM_ALLOWED_FILE_DIRS", "")
     allowed_dirs = [
         Path(directory).expanduser().resolve()
-        for directory in configured_dirs.split(os.pathsep)
-        if directory
-    ]
+        for directory in configured.split(os.pathsep)
+        if directory.strip()
+    ] or [_default_upload_root()]
+    resolved_path = Path(file_path).expanduser().resolve()  # follows symlinks
     if any(resolved_path.is_relative_to(directory) for directory in allowed_dirs):
         return
 
     raise ValidationError(
-        f"File path '{resolved_path}' is outside allowed directories configured by "
-        "NOTEBOOKLM_ALLOWED_FILE_DIRS."
+        f"File path '{resolved_path}' is outside allowed directories {allowed_dirs}. "
+        "Copy the file there or set NOTEBOOKLM_ALLOWED_FILE_DIRS."
     )
 
 
@@ -257,7 +262,7 @@ def add_source(
     except Exception as e:
         if source_type == "file" and file_path:
             user_message = f"Could not add file source: {e}"
-            hint = (
+            hint: str | None = (
                 "File paths must be accessible on the machine running nlm or the MCP server. "
                 f"Received path: {file_path}"
             )

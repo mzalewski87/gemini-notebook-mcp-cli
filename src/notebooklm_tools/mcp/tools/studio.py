@@ -8,7 +8,7 @@ from ...services import ServiceError, ValidationError
 from ...services import notebooks as notebooks_service
 from ...services import studio as studio_service
 from ...utils.config import get_default_language
-from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool
+from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool, untrusted
 
 # Auth guard: avoid a live HTTP check on every studio_create call. We check
 # at most once per _AUTH_GUARD_TTL seconds; within that window the previous
@@ -432,23 +432,27 @@ def report(
             if plan is None or plan == "":
                 return error_result("action='generate' requires a plan (list of elements).")
             raw = json.loads(plan) if isinstance(plan, str) else plan
-            items = studio_service.parse_element_plan(raw)
+            items = studio_service.parse_element_plan(raw)  # type: ignore[attr-defined]
 
         client = get_client()
 
         if action == "get":
-            payload = dict(studio_service.get_report(client, notebook_id, artifact_id))
+            payload: dict[str, Any] = dict(
+                studio_service.get_report(client, notebook_id, artifact_id)  # type: ignore[attr-defined]
+            )
             artifact_status = payload.pop("status", None)
+            payload["markdown"] = untrusted(payload.get("markdown", ""), f"report:{artifact_id}")
             return {
                 "status": "success",
+                "untrusted_content": True,
                 **payload,
                 "artifact_status": artifact_status,
                 "notebook_url": notebooks_service.notebook_url(client, notebook_id),
             }
 
         if action == "elements":
-            ids = coerce_list(wait_for) if wait_for else None
-            listing = studio_service.list_report_elements(
+            ids: list[str] | None = coerce_list(wait_for) if wait_for else None
+            listing = studio_service.list_report_elements(  # type: ignore[attr-defined]
                 client,
                 notebook_id,
                 artifact_id,
@@ -464,7 +468,7 @@ def report(
             }
 
         if not confirm:
-            prepared = studio_service.prepare_element_plan(
+            prepared = studio_service.prepare_element_plan(  # type: ignore[attr-defined]
                 client, notebook_id, artifact_id, items, language or None
             )
             return {
@@ -484,7 +488,7 @@ def report(
                     for el in prepared.elements
                 ],
             }
-        batch = studio_service.generate_report_elements(
+        batch = studio_service.generate_report_elements(  # type: ignore[attr-defined]
             client, notebook_id, artifact_id, items, language=language or None
         )
         return {

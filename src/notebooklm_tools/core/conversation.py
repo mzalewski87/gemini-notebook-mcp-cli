@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import urllib.parse
+from collections.abc import Iterator
 from typing import Any, Protocol, cast
 
 import httpx as _httpx
@@ -53,6 +54,8 @@ class QueryRejectedError(NotebookLMError):
 
 class _NotebookLookupProtocol(Protocol):
     def get_notebook(self, notebook_id: str, timeout: float | None = None) -> Any: ...
+
+    def list_notebooks(self) -> list[Any]: ...
 
 
 class ConversationMixin(BaseClient):
@@ -214,13 +217,19 @@ class ConversationMixin(BaseClient):
             The conversation UUID string if one exists, or None for new notebooks.
         """
         try:
-            kwargs = {"timeout": timeout} if timeout is not None else {}
-            result = self._call_rpc(
-                self.RPC_GET_CONVERSATIONS,
-                [[], None, notebook_id, 20],
-                path=f"/notebook/{notebook_id}",
-                **kwargs,
-            )
+            if timeout is not None:
+                result = self._call_rpc(
+                    self.RPC_GET_CONVERSATIONS,
+                    [[], None, notebook_id, 20],
+                    path=f"/notebook/{notebook_id}",
+                    timeout=timeout,
+                )
+            else:
+                result = self._call_rpc(
+                    self.RPC_GET_CONVERSATIONS,
+                    [[], None, notebook_id, 20],
+                    path=f"/notebook/{notebook_id}",
+                )
         except Exception:
             # Non-critical: fall back to generating a new UUID
             logger.debug("Failed to fetch conversation ID for notebook %s", notebook_id)
@@ -316,10 +325,14 @@ class ConversationMixin(BaseClient):
                     pending_answer = answer_wrapper[0]
                 else:
                     pending_answer = ""
-            elif turn_type == 1 and len(entry) > 3 and isinstance(entry[3], str):
-                if pending_answer is not None:
-                    pairs.append((entry[3], pending_answer))
-                    pending_answer = None
+            elif (
+                turn_type == 1
+                and len(entry) > 3
+                and isinstance(entry[3], str)
+                and pending_answer is not None
+            ):
+                pairs.append((entry[3], pending_answer))
+                pending_answer = None
 
         if not pairs:
             return None
@@ -655,7 +668,7 @@ class ConversationMixin(BaseClient):
         # Remove anti-XSSI prefix
         start_offset = 4 if response_text.startswith(")]}'") else 0
 
-        def _iter_lines():
+        def _iter_lines() -> Iterator[str]:
             """Yield response lines without materializing the full body."""
             line_start = start_offset
             response_length = len(response_text)

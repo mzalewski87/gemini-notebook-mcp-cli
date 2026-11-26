@@ -1,6 +1,7 @@
 """Chat tools - Query and conversation management."""
 
 import functools
+from typing import Any
 
 import anyio
 
@@ -8,12 +9,14 @@ from ...services import ServiceError
 from ...services import chat as chat_service
 from ._utils import (
     ResultDict,
+    _redact_local_paths,
     coerce_list,
     error_result,
     get_client,
     get_query_timeout,
     logged_tool,
     service_error_result,
+    untrusted,
 )
 
 
@@ -56,7 +59,9 @@ async def notebook_query(
             ),
             abandon_on_cancel=True,
         )
-        return {"status": "success", **result}
+        payload: dict[str, Any] = dict(result)
+        payload["answer"] = untrusted(payload.get("answer", ""), f"notebook:{notebook_id}")
+        return {"status": "success", "untrusted_content": True, **payload}
     except ServiceError as e:
         return service_error_result(e)
     except Exception as e:
@@ -154,7 +159,17 @@ def notebook_query_status(
     """
     try:
         result = chat_service.query_status(query_id)
-        return {"status": "success", **result}
+        payload: dict[str, Any] = dict(result)
+        raw_inner = payload.get("result")
+        if isinstance(raw_inner, dict):
+            inner: dict[str, Any] = dict(raw_inner)
+            inner["answer"] = untrusted(inner.get("answer", ""), f"query:{query_id}")
+            inner["untrusted_content"] = True
+            payload["result"] = inner
+            payload["untrusted_content"] = True
+        if isinstance(payload.get("error"), str):
+            payload["error"] = _redact_local_paths(payload["error"])
+        return {"status": "success", **payload}
     except ServiceError as e:
         return service_error_result(e)
     except Exception as e:

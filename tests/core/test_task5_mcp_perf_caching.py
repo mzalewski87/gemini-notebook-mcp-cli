@@ -576,8 +576,9 @@ def test_locked_store_reload_raises_typed_error(fake_credential_store):
 
 
 def test_env_cookie_guard(monkeypatch, fake_credential_store):
-    """NOTEBOOKLM_COOKIES client never touches disk or runs saved-profile recovery."""
+    """NOTEBOOKLM_COOKIES client (when explicitly opted in) never touches disk or runs saved-profile recovery."""
     monkeypatch.setenv("NOTEBOOKLM_COOKIES", "SID=env_cookie; HSID=env_hsid")
+    monkeypatch.setenv("NOTEBOOKLM_ALLOW_PLAINTEXT_COOKIES_ENV", "1")
 
     with patch.object(NotebookLMClient, "_refresh_auth_tokens"):
         client = mcp_utils.get_client()

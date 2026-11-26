@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from notebooklm_tools.mcp.tools import chat as chat_tools
+from notebooklm_tools.mcp.tools._utils import UNTRUSTED_NOTICE
 from notebooklm_tools.services.errors import ServiceError
 
 
@@ -104,8 +105,48 @@ async def test_notebook_query_accepts_string_source_ids_at_mcp_boundary(monkeypa
         {"notebook_id": "nb-123", "query": "question", "source_ids": "src-1,src-2"},
     )
 
-    assert result.structured_content == {"status": "success", "answer": "ok"}
+    assert result.structured_content == {
+        "status": "success",
+        "untrusted_content": True,
+        "answer": {
+            "untrusted_content": True,
+            "origin": "notebook:nb-123",
+            "notice": UNTRUSTED_NOTICE,
+            "content": "ok",
+        },
+    }
     assert seen["source_ids"] == ["src-1", "src-2"]
+
+
+def test_notebook_query_status_wraps_completed_answer_as_untrusted(monkeypatch):
+    stored = {
+        "query_id": "qid-99",
+        "status": "completed",
+        "result": {
+            "answer": "Derived from external source",
+            "question": "question",
+            "conversation_id": "conv-1",
+            "sources_used": ["src-1"],
+            "citations": {},
+            "references": [],
+        },
+        "error": None,
+        "error_details": None,
+    }
+    monkeypatch.setattr(chat_tools.chat_service, "query_status", lambda qid: stored)
+
+    result = chat_tools.notebook_query_status("qid-99")
+
+    assert result["status"] == "completed"
+    assert result["untrusted_content"] is True
+    assert result["result"]["untrusted_content"] is True
+    assert result["result"]["answer"] == {
+        "untrusted_content": True,
+        "origin": "query:qid-99",
+        "notice": UNTRUSTED_NOTICE,
+        "content": "Derived from external source",
+    }
+    assert stored["result"]["answer"] == "Derived from external source"
 
 
 def test_notebook_query_start_returns_structured_capacity_error(monkeypatch):

@@ -18,10 +18,19 @@ from notebooklm_tools.utils.config import (
 )
 
 
-def test_default_storage_mode_is_file():
-    """Default mode is file for fresh and existing profiles without a marker."""
-    assert get_auth_storage_mode("default") == "file"
-    assert get_auth_storage_mode("custom_profile") == "file"
+def test_default_storage_mode_is_protected_for_new_profiles():
+    """Default mode is protected for fresh profiles without a marker or legacy plaintext files."""
+    assert get_auth_storage_mode("default") == "protected"
+    assert get_auth_storage_mode("custom_profile") == "protected"
+
+
+def test_upgraded_install_legacy_cookies_no_marker_behaves_as_file():
+    """An upgraded install with legacy cookies.json and no marker defaults to file without touching OS store."""
+    profile_dir = get_profile_dir("legacy_cookies")
+    (profile_dir / "cookies.json").write_text(json.dumps({"SID": "123"}))
+
+    assert get_auth_storage_mode("legacy_cookies") == "file"
+    assert not (profile_dir / "storage-mode.json").exists()
 
 
 def test_upgraded_install_legacy_files_no_marker_behaves_as_file(tmp_path):

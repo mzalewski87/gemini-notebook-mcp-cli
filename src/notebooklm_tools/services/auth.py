@@ -66,7 +66,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-def check_auth(*args, **kwargs):
+def check_auth(*args: Any, **kwargs: Any) -> Any:
     """Re-export of `notebooklm_tools.core.auth.check_auth`.
 
     Resolves the implementation lazily on each call so that monkeypatching
@@ -81,7 +81,7 @@ def ensure_profile_ready(profile_name: str | None = None) -> None:
     _core_auth.ensure_profile_ready(profile_name=profile_name)
 
 
-def load_cached_tokens(profile_name: str | None = None):
+def load_cached_tokens(profile_name: str | None = None) -> Any:
     """Re-export of `notebooklm_tools.core.auth.load_cached_tokens`."""
     if profile_name is None:
         return _core_auth.load_cached_tokens()
@@ -89,24 +89,28 @@ def load_cached_tokens(profile_name: str | None = None):
 
 
 def save_tokens_to_cache(
-    tokens,
+    tokens: Any,
     silent: bool = False,
     profile_name: str | None = None,
     expected_revision: str | None = None,
     force: bool = True,
-):
+    email: str | None = None,
+) -> Any:
     """Re-export of `notebooklm_tools.core.auth.save_tokens_to_cache`."""
     kwargs: dict[str, Any] = {}
     if profile_name is not None:
         kwargs["profile_name"] = profile_name
     if expected_revision is not None:
         kwargs["expected_revision"] = expected_revision
+    if email is not None:
+        kwargs["email"] = email
     kwargs["force"] = force
     try:
         return _core_auth.save_tokens_to_cache(tokens, silent=silent, **kwargs)
     except TypeError:
         kwargs.pop("force", None)
         kwargs.pop("expected_revision", None)
+        kwargs.pop("email", None)
         return _core_auth.save_tokens_to_cache(tokens, silent=silent, **kwargs)
 
 
@@ -115,7 +119,7 @@ def get_cache_path() -> Path:
     return _core_auth.get_cache_path()
 
 
-def validate_cookies(cookies):
+def validate_cookies(cookies: Any) -> bool:
     """Re-export of `notebooklm_tools.core.auth.validate_cookies`."""
     return _core_auth.validate_cookies(cookies)
 
@@ -203,14 +207,48 @@ def get_active_auth_state(profile: str | None = None) -> Any:
 _LAZY_CLASS_NAMES = frozenset({"AuthTokens", "AuthManager"})
 
 
-def extract_cookies_from_chrome_export(cookie_data: str | list[dict]) -> dict[str, str]:
-    """Parse a Chrome cookie export. Thin re-export of `core.utils`."""
+def extract_cookies_from_chrome_export(
+    cookie_data: str | list[dict[str, Any]],
+) -> dict[str, str]:
+    """Parse a Chrome cookie export. Thin re-export of `core.utils`.
+
+    Fails closed when NOTEBOOKLM_COOKIES plaintext environment auth is used in MCP
+    unless NOTEBOOKLM_ALLOW_PLAINTEXT_COOKIES_ENV=1 is explicitly set (MEDIUM 3).
+    """
+    import os
+
+    from notebooklm_tools.utils.config import is_plaintext_cookies_env_allowed
+
+    if os.environ.get("NOTEBOOKLM_COOKIES") and not is_plaintext_cookies_env_allowed():
+        raise ValueError(
+            "NOTEBOOKLM_COOKIES plaintext environment variable is disabled by default "
+            "(MEDIUM 3). Remove NOTEBOOKLM_COOKIES from your MCP configuration and run "
+            "'nlm login --storage protected', or set "
+            "NOTEBOOKLM_ALLOW_PLAINTEXT_COOKIES_ENV=1 to explicitly opt in."
+        )
+
     from notebooklm_tools.core.utils import extract_cookies_from_chrome_export as _extract
 
     return _extract(cookie_data)
 
 
-def __getattr__(name):
+def resolve_account_email(
+    cookies: dict[str, str] | list[dict[str, Any]], *, timeout: float = 10.0
+) -> str | None:
+    """Resolve the signed-in Google account email from NotebookLM homepage HTML."""
+    from notebooklm_tools.utils.cdp import extract_email
+
+    try:
+        resp = _core_auth._fetch_notebooklm_homepage(cookies, timeout=timeout)
+        if resp.status_code != 200 or "accounts.google.com" in str(resp.url):
+            return None
+        email = extract_email(resp.text)
+        return email or None
+    except Exception:
+        return None
+
+
+def __getattr__(name: str) -> Any:
     """PEP 562 lazy re-export of class symbols from `core.auth`."""
     if name in _LAZY_CLASS_NAMES:
         from notebooklm_tools.core.auth import AuthManager, AuthTokens

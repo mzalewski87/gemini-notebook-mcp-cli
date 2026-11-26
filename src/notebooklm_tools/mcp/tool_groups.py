@@ -1,23 +1,23 @@
-"""Optional group-based gating of MCP tools.
+"""Group-based gating of MCP tools (with sharing disabled by default).
 
-The server registers a large tool set (55 tools). Clients that only need a
-subset can hide the rest to save context, without editing code, by toggling
-named groups or individual tools through environment variables.
-
-Gating is opt-in: with no configuration, every tool stays visible and behavior
-is unchanged.
+The server registers 54 tools across domain groups. High-risk egress groups
+such as ``sharing`` are disabled by default unless ``NOTEBOOKLM_ALLOW_SHARING=1``
+is set. Clients can further hide or selectively enable groups or individual
+tools through environment variables without editing code.
 
 Resolution order (later wins for a given tool):
+  0. Default deny: ``sharing`` group is disabled unless ``NOTEBOOKLM_ALLOW_SHARING=1``.
   1. env NOTEBOOKLM_DISABLED_GROUPS (comma-separated group names) hides whole
      groups.
   2. env NOTEBOOKLM_DISABLED_TOOLS (comma-separated tool names) hides single
      tools.
   3. env NOTEBOOKLM_ENABLED_TOOLS (comma-separated tool names) re-enables single
-     tools, overriding the two above.
+     tools, overriding the defaults and disables above.
 
 apply(mcp) is called once from server._register_tools() after all tools are
 registered. It uses FastMCP's visibility transform
-(mcp.local_provider.disable(names=...)) so no tool is unregistered, only hidden.
+(mcp.local_provider.disable(names=...)), which hides tools from list_tools()
+and refuses direct calls via call_tool() with NotFoundError.
 """
 
 from __future__ import annotations
@@ -86,7 +86,6 @@ TOOL_GROUPS: dict[str, set[str]] = {
     },
     "auth": {
         "refresh_auth",
-        "save_auth_tokens",
         "profile",
     },
     "server": {
@@ -125,8 +124,15 @@ def _env_names(var: str) -> set[str]:
 
 
 def _resolve_disabled() -> set[str]:
-    """Compute the final set of tool names to hide (empty unless configured)."""
+    """Compute the final set of tool names to disable.
+
+    The ``sharing`` group is disabled by default unless
+    ``NOTEBOOKLM_ALLOW_SHARING=1`` is set.
+    """
     names: set[str] = set()
+    if os.environ.get("NOTEBOOKLM_ALLOW_SHARING") != "1":
+        names |= TOOL_GROUPS.get("sharing", set())
+
     for group in _env_names("NOTEBOOKLM_DISABLED_GROUPS"):
         names |= TOOL_GROUPS.get(group, set())
 

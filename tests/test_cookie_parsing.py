@@ -300,12 +300,21 @@ def test_json_list_google_domain_wins_when_listed_last(tmp_path):
     assert parse_cookies_from_file(f) == {"SID": "google-val"}
 
 
-def test_non_google_duplicate_names_keep_last_value(tmp_path):
-    """Without a .google.com value, the established last-wins rule is unchanged."""
-    f = tmp_path / "cookies.txt"
-    f.write_text(
+def test_non_google_domains_filtered_and_google_subdomains_keep_last_value(tmp_path):
+    """Non-Google domains are dropped (LOW 3), while *.google.com subdomain duplicates keep last-wins."""
+    f_non_google = tmp_path / "non_google.txt"
+    f_non_google.write_text(
         ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfirst-val\n"
         ".google.com.vn\tTRUE\t/\tTRUE\t0\tSID\tsecond-val\n",
         encoding="utf-8",
     )
-    assert parse_cookies_from_file(f) == {"SID": "second-val"}
+    with pytest.raises(AuthenticationError, match="Could not parse cookies"):
+        parse_cookies_from_file(f_non_google)
+
+    f_subdomains = tmp_path / "subdomains.txt"
+    f_subdomains.write_text(
+        "accounts.google.com\tFALSE\t/\tTRUE\t0\tOSID\tfirst-osid\n"
+        "notebooklm.google.com\tFALSE\t/\tTRUE\t0\tOSID\tsecond-osid\n",
+        encoding="utf-8",
+    )
+    assert parse_cookies_from_file(f_subdomains) == {"OSID": "second-osid"}

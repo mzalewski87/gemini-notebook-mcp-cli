@@ -2,9 +2,25 @@
 
 This guide explains how to authenticate with Gemini Notebook (formerly Google NotebookLM) MCP and CLI.
 
+> [!CAUTION]
+> ## 🛡️ Security & Account Scoping Notice (Read Before Authenticating)
+>
+> - **No Scoped OAuth API (`HIGH 1`):** Consumer/Workspace web Gemini Notebook has no public OAuth 2.0/2.1 API with NotebookLM-only scopes. `nlm login` captures `.google.com` account-wide session cookies (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `__Secure-*PSID*`). Whoever holds those cookies has **full access to Gmail, Google Drive, Google Docs, Google Calendar, and any Workspace or Google Cloud admin consoles** belonging to that account.
+> - **Mandatory Dedicated Account Policy:** Authenticate **ONLY with a dedicated, isolated Google account** holding **no corporate mail or Drive data** and **no Workspace or Cloud admin roles** — never sign in with your primary corporate account. Never host this MCP server centrally for multiple users (every caller acts as the single signed-in Google account).
+> - **Protected Storage Enforced by Default (`NLM_AUTH_STORAGE=protected`):** New profiles encrypt cookies at rest using AES-256-GCM (`credentials.enc`) with the key stored in the OS keystore (macOS Keychain, Windows Credential Manager, Linux SecretService), and **fail closed** if the keystore is unavailable unless `--storage file` is explicitly requested in the CLI. In `protected` mode, no plaintext `cookies.json` or root `auth.json` mirror is written.
+> - **Hardened Auth & MCP Surface Controls:**
+>   - `save_auth_tokens` is **removed from the MCP tool surface** (`MEDIUM 4`) so a prompt-injected model cannot swap the active Google account or solicit raw DevTools `Cookie` headers in chat. Use `nlm login` in a terminal instead.
+>   - Passing plaintext `NOTEBOOKLM_COOKIES` in the MCP server environment is **rejected by default** (`MEDIUM 3`).
+>   - Browser cookie extraction filters strictly to `*.google.com` (`LOW 3`). Never point `nlm login --cdp-url` at an everyday browser profile containing corporate SSO or unrelated sessions.
+>   - **Upload Confinement (`MEDIUM 2`):** `source_add(source_type="file")` is fail-closed to `~/Documents/gemini-notebook-uploads` (or `NOTEBOOKLM_UPLOAD_DIR`) unless `NOTEBOOKLM_ALLOWED_FILE_DIRS` is explicitly set.
+>   - **Sharing Disabled by Default (`MEDIUM 1`):** MCP sharing tools are disabled unless `NOTEBOOKLM_ALLOW_SHARING=1` is set, and enforce `NOTEBOOKLM_SHARE_ALLOWED_DOMAINS` + `confirm=True` (plus `NOTEBOOKLM_ALLOW_PUBLIC_SHARE=1` for public links).
+>   - **HTTP/SSE Bearer Auth (`LOW 2`):** Non-stdio transports require `NOTEBOOKLM_MCP_TOKEN` (`StaticTokenVerifier`).
+>   - **Untrusted Content Wrapping (`MEDIUM 5`):** All source, query, research, chat transcript, and interactive report tool outputs carry `{"untrusted_content": true, "origin": ..., "notice": ...}` wrappers.
+> - See **[SECURITY_REMEDIATION.md](../SECURITY_REMEDIATION.md)** for the full 2026-11-25 security review remediation mapping.
+
 > For public HTTP deployment or Claude web/mobile connectors, see
 > [Remote MCP Deployment](REMOTE_MCP.md). Remote use introduces a separate MCP
-> endpoint authentication requirement in addition to the Google browser session
+> endpoint authentication requirement (`NOTEBOOKLM_MCP_TOKEN`) in addition to the Google browser session
 > described here.
 
 ## Overview
@@ -320,26 +336,26 @@ SID=abc123...; HSID=xyz789...; SSID=...; APISID=...; SAPISID=...; __Secure-1PSID
 ---
 
 <a id="protected-storage"></a>
-## Protected Storage (Protected Mode)
+## Protected Storage (Protected Mode — Default)
 
-> 🔒 **New: Protected login storage (recommended)**
-> Your saved Google login can now be encrypted, with its key kept in your computer's keychain instead of a plain file. We highly recommend everyone switch on a personal computer:
+> 🔒 **Protected login storage (default for new profiles)**
+> Saved Google logins default to encrypted storage (`NLM_AUTH_STORAGE=protected`), with the AES-256-GCM key kept in your computer's OS keystore instead of a plain file. Migrate any legacy plain-file profile with:
 >
 >     nlm auth storage set protected
 >
-> Optional: nothing changes unless you turn it on. Servers, cron, Docker and SSH setups can keep the plain file.
+> Headless servers, cron, Docker, and SSH setups without an unlocked OS keystore must explicitly pass `nlm login --storage file` (protected mode fails closed rather than silently falling back to plaintext).
 > [How it works](#protected-storage)
 
 ### Overview
 
-By default, `notebooklm-mcp-cli` stores login cookies in readable JSON files (`file` mode) with `0600` permissions.
+By default for new profiles, `notebooklm-mcp-cli` stores login cookies encrypted in `Protected` mode (`NLM_AUTH_STORAGE=protected`). Legacy profiles that already have a plaintext `cookies.json` on disk continue reading `file` mode until migrated with `nlm auth storage set protected`.
 
 In **Protected mode**, your cookies and session tokens are encrypted on disk with AES-256-GCM (`credentials.enc`). The encryption key is generated uniquely for your computer and stored in your operating system's native keystore:
 - **macOS:** macOS Keychain
 - **Windows:** Windows Credential Manager
 - **Linux:** SecretService API (GNOME Keyring, KWallet)
 
-Protected mode is **optional**. File mode remains the default, and upgrading `notebooklm-mcp-cli` changes nothing until you explicitly choose to enable it.
+Protected mode is the **default for all new profiles** and fails closed if the OS keystore is unavailable unless `--storage file` is explicitly passed.
 
 ### Choosing at first login
 
@@ -686,7 +702,9 @@ No action required from users.
 
 ## Security Notes
 
-- Cookies are stored locally in `~/.notebooklm-mcp-cli/profiles/<name>/auth.json`
-- Each browser profile contains your Google login for Gemini Notebook
-- Never share your `auth.json` files or commit them to version control
-- The `cookies.txt` file in the repo is a template - don't commit real cookies
+- Authenticate **only** with a dedicated, isolated Google account holding no corporate mail/Drive data and no Workspace/Cloud admin roles (`HIGH 1`)
+- New profiles encrypt credentials at rest in `~/.notebooklm-mcp-cli/profiles/<name>/credentials.enc` (`NLM_AUTH_STORAGE=protected`); migrate any legacy plaintext profile via `nlm auth storage set protected` and verify `cookies.json` / root `auth.json` are removed
+- Note that managed browser profile directories (`~/.notebooklm-mcp-cli/chrome-profile*` and Firefox profiles) retain a live browser session when headless refresh is used; exclude `~/.notebooklm-mcp-cli/` from cloud sync and unencrypted backups
+- Never pass `NOTEBOOKLM_COOKIES` in MCP client JSON configs (rejected by default in MCP mode), and never paste raw `Cookie` headers into AI chat windows
+- Never share `credentials.enc`, `cookies.json`, or `auth.json` files or commit credentials to version control
+- The `cookies.txt` file in the repo is a template — never commit real cookies

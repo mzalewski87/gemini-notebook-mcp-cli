@@ -264,10 +264,12 @@ def test_flatten_cookies_prefers_google_com_over_other_domains():
 
     cookies = [
         {"name": "SID", "value": "youtube_sid", "domain": ".youtube.com"},
+        {"name": "SID", "value": "sub_sid", "domain": "notebooklm.google.com"},
         {"name": "SID", "value": "google_sid", "domain": ".google.com"},
         {"name": "SID", "value": "vn_sid", "domain": ".google.com.vn"},
         {"name": "HSID", "value": "youtube_hsid", "domain": ".youtube.com"},
         {"name": "HSID", "value": "google_hsid", "domain": ".google.com"},
+        {"name": "OSID", "value": "nlm_osid", "domain": "notebooklm.google.com"},
         {"name": "ONLY_VN", "value": "vn_only", "domain": ".google.com.vn"},
     ]
 
@@ -275,7 +277,8 @@ def test_flatten_cookies_prefers_google_com_over_other_domains():
 
     assert flat["SID"] == "google_sid"
     assert flat["HSID"] == "google_hsid"
-    assert flat["ONLY_VN"] == "vn_only"
+    assert flat["OSID"] == "nlm_osid"
+    assert "ONLY_VN" not in flat
 
 
 def test_flatten_cookies_passthrough_dict_and_skips_malformed():
